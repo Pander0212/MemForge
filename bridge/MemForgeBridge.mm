@@ -67,9 +67,9 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     _runtime = std::make_unique<memforge::MemForgeRuntime>(backend, cfg, shared_stealth);
 
     // Connect UIKit screenshot & Lua platform hooks
-    __weak typeof(self) weakSelf = self;
+    __weak decltype(self) weakSelf = self;
     _runtime->set_screenshot_provider([weakSelf]() -> std::string {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
+        __strong decltype(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return "";
         NSString *b64 = [strongSelf captureScreenshotPNGBase64];
         return b64 ? b64.UTF8String : "";
@@ -77,7 +77,7 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
 
     memforge::scripting::PlatformHooks ph;
     ph.capture_png_base64 = [weakSelf]() -> std::string {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
+        __strong decltype(weakSelf) strongSelf = weakSelf;
         NSString *b64 = [strongSelf captureScreenshotPNGBase64];
         return b64 ? b64.UTF8String : "";
     };
