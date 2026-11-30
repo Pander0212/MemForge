@@ -106,6 +106,8 @@ if(WIN32)
     target_link_libraries(memforge_core PUBLIC ws2_32)
 elseif(APPLE)
     # pthread lives in libSystem on macOS/iOS; FindThreads' try_compile is unreliable when cross-compiling for iOS.
+    # engine_adapter.cpp enumerates classes via the Objective-C runtime (objc_getClassList / class_getName).
+    target_link_libraries(memforge_core PUBLIC objc)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(memforge_core PUBLIC Threads::Threads)
