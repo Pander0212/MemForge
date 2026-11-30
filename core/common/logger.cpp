@@ -50,7 +50,6 @@ void Logger::log(LogLevel level, const std::string& category, const std::string&
 
     LogEntry entry;
     std::vector<Listener> cbs;
-    std::shared_ptr<std::ofstream> sink;
     {
         std::lock_guard<std::mutex> lk(mutex_);
         entry.seq = next_seq_++;
@@ -67,14 +66,15 @@ void Logger::log(LogLevel level, const std::string& category, const std::string&
         for (const auto& kv : listeners_) {
             cbs.push_back(kv.second);
         }
-        sink = file_sink_;
-    }
 
-    // Append to the persistent debug log file (outside the ring-buffer lock path's
-    // critical section for listeners, but the ofstream itself is only touched here).
-    if (sink && sink->is_open()) {
-        (*sink) << format_entry(entry) << '\n';
-        sink->flush();
+        // Append to the persistent debug log file while still holding the lock, so
+        // writes from concurrent threads are serialized and land in seq order. The
+        // stream is never touched by the listener callbacks below, so there is no
+        // reentrancy risk from doing this inside the critical section.
+        if (file_sink_ && file_sink_->is_open()) {
+            (*file_sink_) << format_entry(entry) << '\n';
+            file_sink_->flush();
+        }
     }
 
     for (const auto& cb : cbs) {
@@ -133,21 +133,20 @@ bool Logger::enable_file_sink(const std::string& path, bool truncate) {
         return false;
     }
 
-    std::vector<LogEntry> backlog;
     {
         std::lock_guard<std::mutex> lk(mutex_);
+        // Flush everything already captured (e.g. very early constructor traces)
+        // so the file contains the full boot sequence from entry #1. This runs
+        // under the lock and *before* file_sink_ is published, so no concurrent
+        // log() can touch the stream until the backlog has been written in order.
+        (*ofs) << "==== MemForge debug log opened (" << path << ") ====\n";
+        for (const auto& e : entries_) {
+            (*ofs) << format_entry(e) << '\n';
+        }
+        ofs->flush();
         file_sink_ = ofs;
         file_sink_path_ = path;
-        // Flush everything already captured (e.g. very early constructor traces)
-        // so the file contains the full boot sequence from entry #1.
-        backlog.assign(entries_.begin(), entries_.end());
     }
-
-    (*ofs) << "==== MemForge debug log opened (" << path << ") ====\n";
-    for (const auto& e : backlog) {
-        (*ofs) << format_entry(e) << '\n';
-    }
-    ofs->flush();
     return true;
 }
 
