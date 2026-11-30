@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "core/common/debug_trace.hpp"
 #include "core/common/logger.hpp"
 #include "core/stealth/stealth_manager.hpp"
 
@@ -261,9 +262,30 @@ static BOOL mf_fileExistsAtPath(id self, SEL _cmd, NSString* path) {
     return orig_fileExistsAtPath ? orig_fileExistsAtPath(self, _cmd, path) : NO;
 }
 
+/// Resolves <App>/Documents/MemForge/memforge_debug.log and makes sure the folder
+/// exists. Runs in constructor(101), before anything else in MemForge, so the full
+/// boot order is captured on disk from the very first function call.
+static void init_early_debug_log() {
+    @autoreleasepool {
+        NSArray<NSString*>* docs =
+            NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString* root = docs.count > 0
+            ? [docs.firstObject stringByAppendingPathComponent:@"MemForge"]
+            : @"/tmp/MemForge";
+        [[NSFileManager defaultManager] createDirectoryAtPath:root
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+        NSString* log_path = [root stringByAppendingPathComponent:@"memforge_debug.log"];
+        DebugTrace::instance().init_file(log_path.UTF8String, /*truncate=*/false);
+        MF_TRACE("boot", "constructor(101) early stealth init reached");
+    }
+}
+
 void install_early_stealth_hooks() {
     static std::once_flag s_once;
     std::call_once(s_once, []() {
+        MF_TRACE_FN("install GOT + NSFileManager early stealth hooks");
         auto& mgr = StealthManager::global_instance();
 
         // Automatically register an original-binary shadow backup if inject_and_sign.sh --backup-orig stored one
@@ -314,6 +336,8 @@ void install_early_stealth_hooks() {
 __attribute__((constructor(101)))
 static void memforge_early_stealth_init(void) {
     @autoreleasepool {
+        // Turn on the always-on debug log FIRST, so everything below is recorded.
+        memforge::stealth::init_early_debug_log();
         memforge::stealth::install_early_stealth_hooks();
     }
 }

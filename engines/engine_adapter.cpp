@@ -1,4 +1,5 @@
 #include "engines/engine_adapter.hpp"
+#include "core/common/debug_trace.hpp"
 #include "core/common/logger.hpp"
 
 #include <algorithm>
@@ -456,6 +457,7 @@ std::vector<EngineDetectionResult> EngineManager::probe_all() const {
 }
 
 EngineDetectionResult EngineManager::detect_engine() {
+    MF_TRACE_FN("probe all engine adapters for best confidence match");
     size_t best_idx = adapters_.size() - 1;
     EngineDetectionResult best = adapters_[best_idx]->detect();
 

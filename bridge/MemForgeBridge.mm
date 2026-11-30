@@ -3,6 +3,7 @@
 #import "bridge/MemForgeBridge.h"
 #import <UIKit/UIKit.h>
 
+#include "core/common/debug_trace.hpp"
 #include "core/mem/darwin_mach_backend.hpp"
 #include "core/memforge_runtime.hpp"
 #include "mcp/mcp_server.hpp"
@@ -47,6 +48,7 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     if (_booted) return;
     _booted = YES;
 
+    MF_TRACE_FN("MemForgeBridge boot: build runtime, hooks, IL2CPP, MCP, overlay");
     memforge::MemForgeConfig cfg;
     NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
     NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
@@ -61,10 +63,14 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     cfg.mcp_bind_host = "127.0.0.1";
     cfg.mcp_port = 8765;
 
+    MF_TRACE("boot", std::string("config ready: bundle=") + cfg.bundle_id +
+                         " ver=" + cfg.app_version + " storage=" + cfg.storage_root);
+
     auto backend = std::make_shared<memforge::mem::DarwinMachBackend>();
     std::shared_ptr<memforge::stealth::StealthManager> shared_stealth(
         &memforge::stealth::StealthManager::global_instance(), [](memforge::stealth::StealthManager*) {});
     _runtime = std::make_unique<memforge::MemForgeRuntime>(backend, cfg, shared_stealth);
+    MF_TRACE("boot", "MemForgeRuntime constructed");
 
     // Connect UIKit screenshot & Lua platform hooks
     __weak decltype(self) weakSelf = self;
@@ -92,11 +98,16 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     _runtime->lua().set_platform_hooks(std::move(ph));
 
     // Wire Titanox breakpoint backend, start IL2CPP background init (no-op if non-Unity), and detect engine
+    MF_TRACE("boot", "wiring Titanox backend");
     memforge::hook::install_ios_titanox_backend(_runtime->hooks());
+    MF_TRACE("boot", "starting IL2CPP background init");
     memforge::il2cpp::start_ios_il2cpp_background_init(_runtime->il2cpp(), _runtime->config());
+    MF_TRACE("boot", "detecting engine");
     _runtime->engines().detect_engine();
+    MF_TRACE("boot", std::string("engine detected: ") + _runtime->engines().active_adapter().name());
 
     // Start embedded in-process MCP server
+    MF_TRACE("boot", "constructing MCP server");
     _mcp = std::make_unique<memforge::mcp::McpServer>(*_runtime);
     _mcp->set_write_confirmation_handler([](const std::string& tool, const nlohmann::json& args) -> bool {
         __block BOOL approved = NO;
@@ -134,6 +145,7 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
         return approved == YES;
     });
     _mcp->start();
+    MF_TRACE("boot", std::string("MCP server started on port ") + std::to_string(_mcp->bound_port()));
 
     // Periodically harvest Titanox logs into MemForge ring-buffer
     dispatch_source_t logTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
@@ -148,10 +160,14 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
 
     // Present floating SwiftUI/UIKit overlay once UIApplication finishes launching
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        MF_TRACE("boot", std::string(MemForgeInstallOverlayWindow
+                                          ? "installing floating overlay window"
+                                          : "overlay installer unavailable (weak symbol null)"));
         if (MemForgeInstallOverlayWindow) {
             MemForgeInstallOverlayWindow();
         }
     });
+    MF_TRACE("boot", "boot() returning; overlay install scheduled (+1.5s)");
 }
 
 - (NSString *)mcpEndpointURL {
@@ -477,6 +493,7 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
 __attribute__((constructor(200)))
 static void memforge_dylib_init(void) {
     @autoreleasepool {
+        MF_TRACE("boot", std::string("constructor(200) memforge_dylib_init -> [MemForgeBridge boot]"));
         [[MemForgeBridge shared] boot];
     }
 }

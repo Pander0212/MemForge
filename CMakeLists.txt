@@ -83,6 +83,7 @@ endif()
 # ==================== Core Static Library (UI-free) ====================
 set(MEMFORGE_CORE_SOURCES
     core/common/logger.cpp
+    core/common/debug_trace.cpp
     core/mem/host_memory_backend.cpp
     core/mem/memory_manager.cpp
     core/stealth/stealth_manager.cpp

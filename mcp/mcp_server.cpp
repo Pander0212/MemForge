@@ -1,4 +1,5 @@
 #include "mcp/mcp_server.hpp"
+#include "core/common/debug_trace.hpp"
 #include "core/common/logger.hpp"
 
 #include <algorithm>
@@ -194,6 +195,7 @@ bool McpServer::check_rate_limit() {
 }
 
 Result<void> McpServer::start() {
+    MF_TRACE_FN("MCP server socket listen/accept thread startup");
     if (running_.load()) return Result<void>::ok();
     ensure_wsa();
 

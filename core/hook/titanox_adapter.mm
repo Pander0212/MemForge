@@ -6,6 +6,7 @@
 #import <sys/time.h>
 
 #include "core/hook/hook_manager.hpp"
+#include "core/common/debug_trace.hpp"
 #include "core/common/logger.hpp"
 
 #if __has_include("third_party/titanox/libtitanox/libtitanox/libtitanox.h")
@@ -73,6 +74,7 @@ void poll_titanox_log_file() {
 
 /// Wires TitanoxHook's hardware breakpoint backend into HookManager when linked.
 void install_ios_titanox_backend(HookManager& mgr) {
+    MF_TRACE_FN("resolve TitanoxHook class and wire breakpoint backend");
 #ifdef MEMFORGE_HAS_TITANOX
     Class titanox_cls = NSClassFromString(@"TitanoxHook");
     if (titanox_cls) {
@@ -94,6 +96,7 @@ void install_ios_titanox_backend(HookManager& mgr) {
 
 /// Installs iOS Speed-Hack hooks across mach_absolute_time, CACurrentMediaTime, and gettimeofday.
 Result<void> install_ios_speed_hack(HookManager& mgr) {
+    MF_TRACE_FN("hook mach_absolute_time / CACurrentMediaTime / gettimeofday");
     g_speed_hook_mgr = &mgr;
     auto r1 = mgr.hook_symbol("mach_absolute_time",
                               reinterpret_cast<void*>(&hooked_mach_absolute_time),

@@ -4,7 +4,9 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <fstream>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -59,9 +61,21 @@ public:
     void set_min_level(LogLevel lvl);
     void clear();
 
+    /// Persistent file sink: every logged entry is also appended to `path`.
+    /// Used by the always-on startup DebugTrace so the boot sequence survives
+    /// a crash and can be inspected off-device. `truncate` starts a fresh file.
+    /// Returns false if the file could not be opened (logging continues in-memory).
+    bool enable_file_sink(const std::string& path, bool truncate = false);
+    void disable_file_sink();
+    bool file_sink_enabled() const;
+    std::string file_sink_path() const;
+
     using Listener = std::function<void(const LogEntry&)>;
     uint64_t add_listener(Listener cb);
     void remove_listener(uint64_t id);
+
+    /// Formats a single entry as a stable one-line log record (used by the file sink).
+    static std::string format_entry(const LogEntry& e);
 
 private:
     Logger() = default;
@@ -73,6 +87,9 @@ private:
     uint64_t next_seq_ = 1;
     uint64_t next_listener_id_ = 1;
     std::vector<std::pair<uint64_t, Listener>> listeners_;
+
+    std::shared_ptr<std::ofstream> file_sink_;
+    std::string file_sink_path_;
 };
 
 } // namespace memforge

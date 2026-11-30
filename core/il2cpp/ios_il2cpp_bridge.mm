@@ -2,6 +2,7 @@
 
 #import <Foundation/Foundation.h>
 #include "core/il2cpp/il2cpp_manager.hpp"
+#include "core/common/debug_trace.hpp"
 #include "core/common/logger.hpp"
 
 #include <thread>
@@ -39,8 +40,11 @@ static inline std::string resolve_il2cpp_framework_path(const std::string& binar
 void start_ios_il2cpp_background_init(Il2CppManager& mgr, const MemForgeConfig& cfg) {
     static std::once_flag s_once;
     std::call_once(s_once, [&mgr, cfg]() {
+        MF_TRACE("il2cpp", "spawning background IL2CPP init thread");
         std::thread([&mgr, cfg]() {
+            MF_TRACE_FN("background IL2CPP init thread body");
             if (!mgr.detect_unity()) {
+                MF_TRACE("il2cpp", "non-Unity app: IL2CPP stays disabled");
                 return; // Non-Unity app: stay cleanly disabled
             }
             std::string fw_path = resolve_il2cpp_framework_path(cfg.il2cpp_binary_name);

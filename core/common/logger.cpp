@@ -1,8 +1,39 @@
 #include "core/common/logger.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <ctime>
 
 namespace memforge {
+
+std::string Logger::format_entry(const LogEntry& e) {
+    // Human-readable local wall-clock timestamp + monotonically increasing seq so
+    // the exact startup order of functions is unambiguous in the file.
+    std::time_t secs = static_cast<std::time_t>(e.timestamp_ms / 1000);
+    int ms = static_cast<int>(e.timestamp_ms % 1000);
+    std::tm tmv{};
+#if defined(_WIN32)
+    localtime_s(&tmv, &secs);
+#else
+    localtime_r(&secs, &tmv);
+#endif
+    char ts[32];
+    std::snprintf(ts, sizeof(ts), "%02d:%02d:%02d.%03d",
+                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec, ms);
+
+    std::string line;
+    line.reserve(e.category.size() + e.message.size() + 48);
+    line += ts;
+    line += " #";
+    line += std::to_string(e.seq);
+    line += " [";
+    line += log_level_to_string(e.level);
+    line += "][";
+    line += e.category;
+    line += "] ";
+    line += e.message;
+    return line;
+}
 
 Logger& Logger::instance() {
     static Logger inst;
@@ -19,6 +50,7 @@ void Logger::log(LogLevel level, const std::string& category, const std::string&
 
     LogEntry entry;
     std::vector<Listener> cbs;
+    std::shared_ptr<std::ofstream> sink;
     {
         std::lock_guard<std::mutex> lk(mutex_);
         entry.seq = next_seq_++;
@@ -35,6 +67,14 @@ void Logger::log(LogLevel level, const std::string& category, const std::string&
         for (const auto& kv : listeners_) {
             cbs.push_back(kv.second);
         }
+        sink = file_sink_;
+    }
+
+    // Append to the persistent debug log file (outside the ring-buffer lock path's
+    // critical section for listeners, but the ofstream itself is only touched here).
+    if (sink && sink->is_open()) {
+        (*sink) << format_entry(entry) << '\n';
+        sink->flush();
     }
 
     for (const auto& cb : cbs) {
@@ -81,6 +121,58 @@ void Logger::set_min_level(LogLevel lvl) {
 void Logger::clear() {
     std::lock_guard<std::mutex> lk(mutex_);
     entries_.clear();
+}
+
+bool Logger::enable_file_sink(const std::string& path, bool truncate) {
+    auto ofs = std::make_shared<std::ofstream>();
+    std::ios_base::openmode mode = std::ios::out | (truncate ? std::ios::trunc : std::ios::app);
+    ofs->open(path, mode);
+    if (!ofs->is_open()) {
+        // Keep in-memory logging working even if the file could not be created.
+        log(LogLevel::Warn, "debug", "Could not open debug log file: " + path);
+        return false;
+    }
+
+    std::vector<LogEntry> backlog;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        file_sink_ = ofs;
+        file_sink_path_ = path;
+        // Flush everything already captured (e.g. very early constructor traces)
+        // so the file contains the full boot sequence from entry #1.
+        backlog.assign(entries_.begin(), entries_.end());
+    }
+
+    (*ofs) << "==== MemForge debug log opened (" << path << ") ====\n";
+    for (const auto& e : backlog) {
+        (*ofs) << format_entry(e) << '\n';
+    }
+    ofs->flush();
+    return true;
+}
+
+void Logger::disable_file_sink() {
+    std::shared_ptr<std::ofstream> old;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        old = file_sink_;
+        file_sink_.reset();
+        file_sink_path_.clear();
+    }
+    if (old && old->is_open()) {
+        old->flush();
+        old->close();
+    }
+}
+
+bool Logger::file_sink_enabled() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return file_sink_ && file_sink_->is_open();
+}
+
+std::string Logger::file_sink_path() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return file_sink_path_;
 }
 
 uint64_t Logger::add_listener(Listener cb) {

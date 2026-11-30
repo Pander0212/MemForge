@@ -1,4 +1,5 @@
 #include "mcp/mcp_server.hpp"
+#include "core/common/debug_trace.hpp"
 #include "core/common/logger.hpp"
 
 #include <algorithm>
@@ -249,6 +250,29 @@ void McpServer::register_all_tools() {
     add_tool({"stealth_status", "Returns active stealth methods, hidden images/paths, shadow files, and tamper-check telemetry.",
               obj_schema(), false, [this](const nlohmann::json&) -> Result<nlohmann::json> {
                   return Result<nlohmann::json>::ok(rt_.stealth().status_json());
+              }});
+
+    add_tool({"debug_log", "Inspects/controls the always-on startup DebugTrace file log. "
+                           "Pass {enabled:bool} to toggle tracing, {tail:N} to return the last N log lines.",
+              obj_schema({{"enabled", {{"type", "boolean"}}}, {"tail", {{"type", "integer"}}}}), false,
+              [this](const nlohmann::json& args) -> Result<nlohmann::json> {
+                  auto& dt = DebugTrace::instance();
+                  if (args.contains("enabled") && args["enabled"].is_boolean()) {
+                      dt.set_enabled(args["enabled"].get<bool>());
+                  }
+                  size_t tail = args.value("tail", static_cast<size_t>(50));
+                  nlohmann::json lines = nlohmann::json::array();
+                  auto entries = Logger::instance().get_entries(0, 4096);
+                  size_t start = entries.size() > tail ? entries.size() - tail : 0;
+                  for (size_t i = start; i < entries.size(); ++i) {
+                      lines.push_back(Logger::format_entry(entries[i]));
+                  }
+                  return Result<nlohmann::json>::ok({
+                      {"enabled", dt.enabled()},
+                      {"file_ready", dt.file_ready()},
+                      {"file_path", dt.file_path()},
+                      {"lines", std::move(lines)}
+                  });
               }});
 
     add_tool({"set_write_method", "Sets per-app memory write method: got (A), rtld (B), patch_detector (C), restore (D).",
