@@ -1,4 +1,5 @@
 #include "core/mem/host_memory_backend.hpp"
+#include "core/common/debug_trace.hpp"
 #include "core/memforge_runtime.hpp"
 #include "mcp/mcp_server.hpp"
 #include "tests/dummy_app/host/dummy_game.hpp"
@@ -8,6 +9,8 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -687,6 +690,136 @@ void test_stealth_anti_tamper_layer() {
     EXPECT_TRUE(f.rt->stealth().is_method_active(stealth::StealthMethod::HideTweakPaths));
 }
 
+
+std::string read_file_text(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+void test_debug_trace_file_log() {
+    auto dir = std::filesystem::temp_directory_path() / "memforge_trace_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto log_path = dir / "memforge_debug.log";
+
+    auto& lg = Logger::instance();
+    auto& dt = DebugTrace::instance();
+    lg.disable_file_sink();
+
+    // Entry logged BEFORE the sink exists must still end up in the file (backlog flush).
+    lg.info("early", "backlog-marker");
+    EXPECT_TRUE(dt.init_file(log_path.string(), /*truncate=*/true, /*force=*/true));
+    EXPECT_TRUE(dt.file_ready());
+
+    MF_TRACE("unit", "hello-trace");
+    {
+        MF_TRACE_FN("scoped-detail");
+        lg.info("stealth.event", "noisy-1");
+        lg.info("stealth.event", "noisy-2");
+    }
+    lg.warn("misc", "warn-line");
+
+    // Disabled tracer must not evaluate its arguments.
+    dt.set_enabled(false);
+    int evaluated = 0;
+    MF_TRACE("unit", (++evaluated, std::string("should-not-appear")));
+    dt.set_enabled(true);
+    EXPECT_EQ(evaluated, 0);
+
+    lg.disable_file_sink();
+    EXPECT_TRUE(!dt.file_ready());  // state is live, not cached
+
+    std::string txt = read_file_text(log_path);
+    EXPECT_TRUE(txt.find("backlog-marker") != std::string::npos);
+    EXPECT_TRUE(txt.find("[trace] unit: hello-trace") != std::string::npos);
+    EXPECT_TRUE(txt.find("-> enter") != std::string::npos && txt.find("(scoped-detail)") != std::string::npos);
+    EXPECT_TRUE(txt.find("<- leave") != std::string::npos);
+    EXPECT_TRUE(txt.find("warn-line") != std::string::npos);
+    EXPECT_TRUE(txt.find("noisy-1") == std::string::npos);                 // flood category not written
+    EXPECT_TRUE(txt.find("high-frequency 'stealth.event'") != std::string::npos);  // but summarized
+    EXPECT_TRUE(txt.find("should-not-appear") == std::string::npos);
+    {   // Multi-line messages must stay one record per line (escaped, not split).
+        LogEntry multi; multi.seq = 1; multi.timestamp_ms = 0; multi.category = "lua";
+        multi.message = "stack traceback:\n\t[C]: in main\r\nend";
+        std::string rec = Logger::format_entry(multi);
+        EXPECT_TRUE(rec.find('\n') == std::string::npos && rec.find('\r') == std::string::npos);
+        EXPECT_TRUE(rec.find("stack traceback:\\n") != std::string::npos);
+        EXPECT_TRUE(rec.rfind("1970-01-01T00:00:00.000Z #1", 0) == 0);  // epoch formats correctly (UTC, no tz lookup)
+    }
+    EXPECT_TRUE(txt.find("Z #") != std::string::npos);                     // UTC timestamp + seq
+
+    // init_file works again after disable (previously a stale flag blocked this).
+    EXPECT_TRUE(dt.init_file(log_path.string(), /*truncate=*/false));
+    EXPECT_TRUE(dt.file_ready());
+
+    // Concurrent writers: strictly increasing seq, no torn lines.
+    lg.disable_file_sink();
+    EXPECT_TRUE(dt.init_file(log_path.string(), /*truncate=*/true, /*force=*/true));
+    std::vector<std::thread> th;
+    for (int t = 0; t < 6; ++t) {
+        th.emplace_back([t]() {
+            for (int i = 0; i < 200; ++i) MF_TRACE("mt" + std::to_string(t), "n" + std::to_string(i));
+        });
+    }
+    for (auto& x : th) x.join();
+    lg.disable_file_sink();
+    {
+        std::ifstream in(log_path);
+        std::string line;
+        long last = -1, regressions = 0, torn = 0, data = 0;
+        while (std::getline(in, line)) {
+            if (line.rfind("====", 0) == 0 || line.rfind("----", 0) == 0) continue;  // markers / suppression summaries
+            auto h = line.find(" #");
+            if (h == std::string::npos) { ++torn; std::cerr << "[diag] line without seq: '" << line << "'\n"; continue; }
+            long seq = std::stol(line.substr(h + 2));
+            if (seq <= last) ++regressions;
+            last = seq;
+            ++data;
+        }
+        EXPECT_EQ(regressions, 0L);
+        EXPECT_EQ(torn, 0L);
+        EXPECT_TRUE(data >= 6 * 200);
+    }
+
+    // Size cap -> rotation to <path>.1
+    lg.set_file_sink_max_bytes(2048);
+    EXPECT_TRUE(dt.init_file(log_path.string(), /*truncate=*/true, /*force=*/true));
+    for (int i = 0; i < 200; ++i) lg.warn("rot", std::string(60, 'x') + std::to_string(i));
+    lg.disable_file_sink();
+    lg.set_file_sink_max_bytes(8u * 1024u * 1024u);
+    EXPECT_TRUE(std::filesystem::exists(log_path.string() + ".1"));
+    EXPECT_TRUE(std::filesystem::file_size(log_path) < 4096);
+
+    // MCP debug_log tool: tail + input validation.
+    {
+        auto f = std::make_unique<TestFixture>();
+        mcp::McpServer server(*f->rt);
+        auto ok = server.handle_jsonrpc({
+            {"jsonrpc", "2.0"}, {"id", 301}, {"method", "tools/call"},
+            {"params", {{"name", "debug_log"}, {"arguments", {{"tail", 5}}}}}
+        });
+        EXPECT_TRUE(!ok["result"]["isError"].get<bool>());
+        EXPECT_TRUE(ok["result"]["structuredContent"]["lines"].size() <= 5);
+        EXPECT_TRUE(ok["result"]["structuredContent"]["enabled"].get<bool>());
+
+        auto bad = server.handle_jsonrpc({
+            {"jsonrpc", "2.0"}, {"id", 302}, {"method", "tools/call"},
+            {"params", {{"name", "debug_log"}, {"arguments", {{"tail", "ten"}}}}}
+        });
+        EXPECT_TRUE(bad["result"]["isError"].get<bool>());
+
+        auto neg = server.handle_jsonrpc({
+            {"jsonrpc", "2.0"}, {"id", 303}, {"method", "tools/call"},
+            {"params", {{"name", "debug_log"}, {"arguments", {{"tail", -7}}}}}
+        });
+        EXPECT_TRUE(!neg["result"]["isError"].get<bool>());
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -696,6 +829,7 @@ int main() {
     test_il2cpp_smart_tools_lua_and_engines();
     test_mcp_server_http_auth_and_workflow();
     test_stealth_anti_tamper_layer();
+    test_debug_trace_file_log();
 
     std::cout << "\n========================================\n"
               << "MemForge Tests Finished: " << g_passed << " passed, " << g_failed << " failed.\n"

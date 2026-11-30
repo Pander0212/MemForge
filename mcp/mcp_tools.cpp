@@ -260,7 +260,17 @@ void McpServer::register_all_tools() {
                   if (args.contains("enabled") && args["enabled"].is_boolean()) {
                       dt.set_enabled(args["enabled"].get<bool>());
                   }
-                  size_t tail = args.value("tail", static_cast<size_t>(50));
+                  // Validate instead of letting nlohmann throw (a wrong type would surface
+                  // as a misleading "Parse error"); negative / huge values are clamped.
+                  size_t tail = 50;
+                  if (args.contains("tail")) {
+                      if (!args["tail"].is_number_integer()) {
+                          return Result<nlohmann::json>::err("INVALID_ARGUMENT", "'tail' must be an integer",
+                                                             "Pass a line count between 1 and 4096");
+                      }
+                      auto t = args["tail"].get<int64_t>();
+                      tail = static_cast<size_t>(std::min<int64_t>(std::max<int64_t>(t, 1), 4096));
+                  }
                   nlohmann::json lines = nlohmann::json::array();
                   auto entries = Logger::instance().get_entries(0, 4096);
                   size_t start = entries.size() > tail ? entries.size() - tail : 0;

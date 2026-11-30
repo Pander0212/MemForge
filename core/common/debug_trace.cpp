@@ -8,12 +8,11 @@ DebugTrace& DebugTrace::instance() {
 }
 
 bool DebugTrace::init_file(const std::string& path, bool truncate, bool force) {
-    if (file_ready_.load(std::memory_order_relaxed) && !force) {
+    if (!force && Logger::instance().file_sink_enabled()) {
         return true;
     }
     bool ok = Logger::instance().enable_file_sink(path, truncate);
     if (ok) {
-        file_ready_.store(true, std::memory_order_relaxed);
         Logger::instance().info("debug", "DebugTrace file sink active: " + path);
     }
     return ok;
@@ -32,11 +31,11 @@ void DebugTrace::event(const std::string& where, const std::string& detail) {
     }
 }
 
-DebugTrace::ScopedTrace::ScopedTrace(const char* fn, const std::string& detail)
+DebugTrace::ScopedTrace::ScopedTrace(const char* fn, const char* detail)
     : fn_(fn), active_(DebugTrace::instance().enabled()) {
     if (active_) {
         std::string msg = std::string("-> enter ") + (fn_ ? fn_ : "?");
-        if (!detail.empty()) msg += " (" + detail + ")";
+        if (detail && *detail) msg += std::string(" (") + detail + ")";
         Logger::instance().log(LogLevel::Debug, "trace.fn", msg);
     }
 }

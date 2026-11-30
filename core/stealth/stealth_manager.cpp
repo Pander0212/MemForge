@@ -82,7 +82,9 @@ void StealthManager::record_event(const std::string& category, const std::string
     if (events_.size() > 512) {
         events_.erase(events_.begin(), events_.begin() + 128);
     }
-    Logger::instance().info("stealth", "[" + category + "] target=" + target +
+    // Own category: emitted once per intercepted libc call, so the debug file sink
+    // counts these instead of writing every one (counts live in stealth_status).
+    Logger::instance().info("stealth.event", "[" + category + "] target=" + target +
                                            " intercepted=" + (intercepted ? "true" : "false") +
                                            " action=" + action);
 }

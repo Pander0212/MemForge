@@ -70,11 +70,24 @@ public:
     bool file_sink_enabled() const;
     std::string file_sink_path() const;
 
+    /// Size cap for the log file (default 8 MiB). When exceeded, the file is rotated
+    /// to "<path>.1" (replacing any previous one) and a fresh file is started, so the
+    /// always-on log can never grow without bound.
+    void set_file_sink_max_bytes(size_t max_bytes);
+
+    /// Categories that are counted but NOT written to the file, because they are
+    /// emitted once per intercepted libc call and would flood the file and slow the
+    /// host app. A summary line is written for every 1000 suppressed entries.
+    /// Default: "stealth.event".
+    void set_file_sink_noisy_categories(std::vector<std::string> categories);
+
     using Listener = std::function<void(const LogEntry&)>;
     uint64_t add_listener(Listener cb);
     void remove_listener(uint64_t id);
 
     /// Formats a single entry as a stable one-line log record (used by the file sink).
+    /// Timestamps are UTC and computed arithmetically (no localtime/tz database/libc
+    /// file I/O), so formatting is safe while the logger lock is held.
     static std::string format_entry(const LogEntry& e);
 
 private:
@@ -88,8 +101,18 @@ private:
     uint64_t next_listener_id_ = 1;
     std::vector<std::pair<uint64_t, Listener>> listeners_;
 
+    // File sink helpers; callers must hold mutex_.
+    void sink_write_locked(const LogEntry& e);
+    void sink_write_line_locked(const std::string& line, bool force_flush);
+    void sink_rotate_locked();
+
     std::shared_ptr<std::ofstream> file_sink_;
     std::string file_sink_path_;
+    size_t sink_bytes_ = 0;
+    size_t sink_max_bytes_ = 8u * 1024u * 1024u;
+    size_t sink_pending_lines_ = 0;
+    uint64_t sink_suppressed_ = 0;
+    std::vector<std::string> sink_noisy_categories_{"stealth.event"};
 };
 
 } // namespace memforge
