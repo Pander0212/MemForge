@@ -77,11 +77,13 @@ void install_ios_titanox_backend(HookManager& mgr) {
     Class titanox_cls = NSClassFromString(@"TitanoxHook");
     if (titanox_cls) {
         mgr.set_breakpoint_backend(
-            [](void* target, void* replacement) -> bool {
-                return [TitanoxHook addBreakpointAtAddress:target withHook:replacement] == YES;
+            // Messages go through the runtime-resolved Class so there is no hard link-time
+            // reference to _OBJC_CLASS_$_TitanoxHook (Titanox is optional and not linked into the dylib).
+            [titanox_cls](void* target, void* replacement) -> bool {
+                return [titanox_cls addBreakpointAtAddress:target withHook:replacement] == YES;
             },
-            [](void* target) -> bool {
-                return [TitanoxHook removeBreakpointAtAddress:target] == YES;
+            [titanox_cls](void* target) -> bool {
+                return [titanox_cls removeBreakpointAtAddress:target] == YES;
             });
         Logger::instance().info("titanox", "Wired TitanoxHook breakpoint backend into HookManager");
     }
