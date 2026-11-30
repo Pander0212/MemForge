@@ -5,7 +5,12 @@
 
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
+// <mach/mach_vm.h> is explicitly unsupported in the iOS SDK; iOS uses the vm_* equivalents below
+// (vm_address_t is 64-bit on arm64, so the semantics are identical).
 #include <mach/mach_vm.h>
+#endif
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <cstring>
@@ -37,6 +42,50 @@ vm_prot_t flags_to_mach_prot(uint32_t f) {
 
 using MachVmProtectFn = kern_return_t (*)(vm_map_t, mach_vm_address_t, mach_vm_size_t, boolean_t, vm_prot_t);
 using MachVmWriteFn   = kern_return_t (*)(vm_map_t, mach_vm_address_t, vm_offset_t, mach_msg_type_number_t);
+
+// ---- Portable VM primitives: mach_vm_* on macOS, vm_* on iOS (mach_vm.h unavailable) ----
+kern_return_t mf_vm_region_recurse(mach_vm_address_t* addr, mach_vm_size_t* size, natural_t* depth,
+                                   vm_region_recurse_info_t info, mach_msg_type_number_t* count) {
+#if TARGET_OS_IPHONE
+    vm_address_t a = static_cast<vm_address_t>(*addr);
+    vm_size_t sz = 0;
+    kern_return_t kr = vm_region_recurse_64(mach_task_self(), &a, &sz, depth, info, count);
+    *addr = static_cast<mach_vm_address_t>(a);
+    *size = static_cast<mach_vm_size_t>(sz);
+    return kr;
+#else
+    return mach_vm_region_recurse(mach_task_self(), addr, size, depth, info, count);
+#endif
+}
+
+kern_return_t mf_vm_read_overwrite(mach_vm_address_t addr, mach_vm_size_t size, void* out, mach_vm_size_t* out_size) {
+#if TARGET_OS_IPHONE
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), static_cast<vm_address_t>(addr),
+                                         static_cast<vm_size_t>(size),
+                                         reinterpret_cast<vm_address_t>(out), &got);
+    *out_size = static_cast<mach_vm_size_t>(got);
+    return kr;
+#else
+    return mach_vm_read_overwrite(mach_task_self(), addr, size, reinterpret_cast<mach_vm_address_t>(out), out_size);
+#endif
+}
+
+kern_return_t mf_vm_protect(vm_map_t task, mach_vm_address_t addr, mach_vm_size_t size, boolean_t set_max, vm_prot_t prot) {
+#if TARGET_OS_IPHONE
+    return vm_protect(task, static_cast<vm_address_t>(addr), static_cast<vm_size_t>(size), set_max, prot);
+#else
+    return mach_vm_protect(task, addr, size, set_max, prot);
+#endif
+}
+
+kern_return_t mf_vm_write(vm_map_t task, mach_vm_address_t addr, vm_offset_t data, mach_msg_type_number_t count) {
+#if TARGET_OS_IPHONE
+    return vm_write(task, static_cast<vm_address_t>(addr), data, count);
+#else
+    return mach_vm_write(task, addr, data, count);
+#endif
+}
 
 std::string basename_of(const char* path) {
     if (!path) return "";
@@ -85,8 +134,8 @@ std::vector<MemoryRegion> DarwinMachBackend::list_regions() const {
     while (true) {
         vm_region_submap_info_data_64_t info{};
         mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-        kern_return_t kr = mach_vm_region_recurse(
-            mach_task_self(), &addr, &size, &depth,
+        kern_return_t kr = mf_vm_region_recurse(
+            &addr, &size, &depth,
             reinterpret_cast<vm_region_recurse_info_t>(&info), &count);
         if (kr != KERN_SUCCESS) break;
         if (info.is_submap) {
@@ -110,8 +159,8 @@ std::optional<MemoryRegion> DarwinMachBackend::query_region(Address target) cons
     natural_t depth = 1;
     vm_region_submap_info_data_64_t info{};
     mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-    kern_return_t kr = mach_vm_region_recurse(
-        mach_task_self(), &addr, &size, &depth,
+    kern_return_t kr = mf_vm_region_recurse(
+        &addr, &size, &depth,
         reinterpret_cast<vm_region_recurse_info_t>(&info), &count);
     if (kr != KERN_SUCCESS) return std::nullopt;
     if (target < addr || target >= addr + size) return std::nullopt;
@@ -167,11 +216,10 @@ Result<void> DarwinMachBackend::read_raw(Address addr, void* out_buf, Size size)
         return Result<void>::err("INVALID_ARG", "Null buffer or zero size");
     }
     mach_vm_size_t out_size = 0;
-    kern_return_t kr = mach_vm_read_overwrite(
-        mach_task_self(),
+    kern_return_t kr = mf_vm_read_overwrite(
         static_cast<mach_vm_address_t>(addr),
         static_cast<mach_vm_size_t>(size),
-        reinterpret_cast<mach_vm_address_t>(out_buf),
+        out_buf,
         &out_size);
     if (kr != KERN_SUCCESS || out_size != size) {
         return Result<void>::err("MACH_READ_FAILED",
@@ -197,11 +245,11 @@ Result<void> DarwinMachBackend::write_raw(Address addr, const void* data, Size s
 Result<uint32_t> DarwinMachBackend::protect(Address addr, Size size, uint32_t new_prot) {
     auto reg = query_region(addr);
     uint32_t old_prot = reg ? reg->protection : PROT_READ_FLAG;
-    kern_return_t kr = mach_vm_protect(mach_task_self(),
-                                       static_cast<mach_vm_address_t>(addr),
-                                       static_cast<mach_vm_size_t>(size),
-                                       FALSE,
-                                       flags_to_mach_prot(new_prot) | VM_PROT_COPY);
+    kern_return_t kr = mf_vm_protect(mach_task_self(),
+                                     static_cast<mach_vm_address_t>(addr),
+                                     static_cast<mach_vm_size_t>(size),
+                                     FALSE,
+                                     flags_to_mach_prot(new_prot) | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
         return Result<uint32_t>::err("MACH_PROTECT_FAILED",
                                      "mach_vm_protect failed (kr=" + std::to_string(kr) + ")",
@@ -214,7 +262,7 @@ Result<uint32_t> DarwinMachBackend::protect_direct(Address addr, Size size, uint
     auto reg = query_region(addr);
     uint32_t old_prot = reg ? reg->protection : PROT_READ_FLAG;
     auto fn = reinterpret_cast<MachVmProtectFn>(direct_vm_protect_fn_);
-    if (!fn) fn = &mach_vm_protect;
+    if (!fn) fn = &mf_vm_protect;
     kern_return_t kr = fn(mach_task_self(),
                           static_cast<mach_vm_address_t>(addr),
                           static_cast<mach_vm_size_t>(size),
@@ -230,7 +278,7 @@ Result<uint32_t> DarwinMachBackend::protect_direct(Address addr, Size size, uint
 
 Result<void> DarwinMachBackend::write_direct(Address addr, const void* data, Size size) {
     auto fn = reinterpret_cast<MachVmWriteFn>(direct_vm_write_fn_);
-    if (!fn) fn = &mach_vm_write;
+    if (!fn) fn = &mf_vm_write;
     kern_return_t kr = fn(mach_task_self(),
                           static_cast<mach_vm_address_t>(addr),
                           reinterpret_cast<vm_offset_t>(data),
