@@ -17,6 +17,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -24,6 +27,12 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
+
+#if defined(_MSC_VER)
+#define MEMFORGE_NOINLINE __declspec(noinline)
+#else
+#define MEMFORGE_NOINLINE __attribute__((noinline))
 #endif
 
 namespace {
@@ -118,13 +127,26 @@ struct TestFixture {
 static int32_t hooked_calc_reward(int32_t base) { return base * 100; }
 static int32_t hooked_weapon_damage(const void*) { return 9999; }
 
+} // namespace
+
+// External linkage on purpose: with an anonymous-namespace class and no derived types the
+// optimizer proves the dynamic type and devirtualizes the call, bypassing the swapped vptr.
+namespace memforge_test_support {
 struct VmtTestBase {
     virtual int32_t value() const { return 42; }
 };
+} // namespace memforge_test_support
 
-__attribute__((noinline))
-static int32_t invoke_vmt_value(VmtTestBase* volatile ptr) {
-    return ptr->value();
+namespace {
+
+using memforge_test_support::VmtTestBase;
+
+// Object under test is read through a volatile global so its dynamic type is opaque to the compiler.
+VmtTestBase* volatile g_vmt_target = nullptr;
+
+MEMFORGE_NOINLINE int32_t invoke_vmt_value() {
+    VmtTestBase* p = g_vmt_target;
+    return p->value();
 }
 
 void test_memory_and_write_methods_a_to_d() {
@@ -280,12 +302,14 @@ void test_hooks_disasm_patcher_and_offsets() {
 
     // C++ VMT Hook swap + restore through non-devirtualized dynamic dispatch
     auto target = std::make_unique<VmtTestBase>();
-    EXPECT_EQ(invoke_vmt_value(target.get()), 42);
+    g_vmt_target = target.get();
+    EXPECT_EQ(invoke_vmt_value(), 42);
     void* orig_vt_fn = nullptr;
     auto vmt_id = f.rt->hooks().hook_vtable(target.get(), 0, reinterpret_cast<void*>(&hooked_weapon_damage), &orig_vt_fn).value();
-    EXPECT_EQ(invoke_vmt_value(target.get()), 9999);
+    EXPECT_EQ(invoke_vmt_value(), 9999);
     EXPECT_TRUE(f.rt->hooks().remove_hook(vmt_id).is_ok());
-    EXPECT_EQ(invoke_vmt_value(target.get()), 42);
+    EXPECT_EQ(invoke_vmt_value(), 42);
+    g_vmt_target = nullptr;
 
     // Breakpoint hook 6-slot cap
     std::vector<uint64_t> brks;

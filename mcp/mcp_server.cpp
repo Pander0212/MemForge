@@ -11,16 +11,23 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 using NativeSocket = SOCKET;
 static constexpr NativeSocket kInvalidSock = INVALID_SOCKET;
 static void close_native_socket(NativeSocket s) { closesocket(s); }
+#define MEMFORGE_POLL WSAPoll
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
+#define MEMFORGE_POLL ::poll
 using NativeSocket = int;
 static constexpr NativeSocket kInvalidSock = -1;
 static void close_native_socket(NativeSocket s) { ::close(s); }
@@ -43,6 +50,38 @@ void ensure_wsa() {
 #else
 void ensure_wsa() {}
 #endif
+
+// Waits up to timeout_ms for the socket to become readable (incoming connection / data).
+bool wait_readable(NativeSocket s, int timeout_ms) {
+#ifdef _WIN32
+    WSAPOLLFD pfd{};
+#else
+    pollfd pfd{};
+#endif
+    pfd.fd = s;
+    pfd.events = POLLIN;
+    int r = MEMFORGE_POLL(&pfd, 1, timeout_ms);
+    return r > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+}
+
+void set_recv_timeout(NativeSocket s, int timeout_ms) {
+#ifdef _WIN32
+    DWORD tv = static_cast<DWORD>(timeout_ms);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+    timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+bool constant_time_equals(const std::string& a, const std::string& b) {
+    unsigned char diff = static_cast<unsigned char>(a.size() != b.size());
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    return diff == 0;
+}
 
 std::string to_lower_copy(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -207,28 +246,50 @@ Result<void> McpServer::start() {
 
 void McpServer::stop() {
     if (!running_.exchange(false)) return;
+
+    // The accept loop polls with a short timeout and observes running_ == false, so joining is
+    // reliable on every platform (closing a listening socket does not wake a blocked accept()).
+    if (server_thread_.joinable()) {
+        server_thread_.join();
+    }
     if (listen_sock_ != -1) {
         close_native_socket(static_cast<NativeSocket>(listen_sock_));
         listen_sock_ = -1;
     }
-    if (server_thread_.joinable()) {
-        server_thread_.join();
-    }
+
+    // Client handlers exit promptly: SSE loops check running_, blocking recv() has a timeout.
+    std::unique_lock<std::mutex> lk(clients_mutex_);
+    clients_cv_.wait(lk, [this]() { return active_clients_ == 0; });
 }
 
 void McpServer::accept_loop() {
+    const NativeSocket ls = static_cast<NativeSocket>(listen_sock_);
     while (running_.load()) {
+        if (!wait_readable(ls, 200)) continue;
+
         sockaddr_in client_addr{};
         socklen_t len = sizeof(client_addr);
-        NativeSocket cs = ::accept(static_cast<NativeSocket>(listen_sock_),
-                                   reinterpret_cast<sockaddr*>(&client_addr), &len);
-        if (cs == kInvalidSock) {
-            if (!running_.load()) break;
-            continue;
+        NativeSocket cs = ::accept(ls, reinterpret_cast<sockaddr*>(&client_addr), &len);
+        if (cs == kInvalidSock) continue;
+
+        set_recv_timeout(cs, 5000);
+        {
+            std::lock_guard<std::mutex> lk(clients_mutex_);
+            ++active_clients_;
         }
-        std::thread([this, cs]() {
-            handle_client_socket(static_cast<intptr_t>(cs));
-        }).detach();
+        try {
+            std::thread([this, cs]() {
+                handle_client_socket(static_cast<intptr_t>(cs));
+                std::lock_guard<std::mutex> lk(clients_mutex_);
+                --active_clients_;
+                clients_cv_.notify_all();
+            }).detach();
+        } catch (...) {
+            close_native_socket(cs);
+            std::lock_guard<std::mutex> lk(clients_mutex_);
+            --active_clients_;
+            clients_cv_.notify_all();
+        }
     }
 }
 
@@ -334,7 +395,7 @@ void McpServer::handle_client_socket(intptr_t raw_sock) {
     auto auth_it = headers.find("authorization");
     if (auth_it != headers.end()) {
         std::string expected = "Bearer " + auth_token_;
-        authorized = (auth_it->second == expected);
+        authorized = constant_time_equals(auth_it->second, expected);
     }
 
     if (!authorized) {

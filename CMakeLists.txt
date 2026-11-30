@@ -11,6 +11,13 @@ set(MEMFORGE_DYLIB_NAME "MemForge" CACHE STRING "Output dylib basename (e.g. 'li
 option(MEMFORGE_USE_CAPSTONE "Enable Capstone ARM64 disassembler" OFF)
 option(MEMFORGE_USE_KEYSTONE "Enable Keystone ARM64 assembler" OFF)
 
+# MSVC: UTF-8 source/execution charset, no min/max macros from <windows.h>,
+# and no deprecation noise from the CRT / Winsock APIs used in portable code.
+if(MSVC)
+    add_compile_options(/utf-8 /Zc:__cplusplus)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WINSOCK_DEPRECATED_NO_WARNINGS)
+endif()
+
 include(FetchContent)
 
 # 1. nlohmann/json (MIT)
@@ -97,6 +104,8 @@ target_link_libraries(memforge_core PUBLIC nlohmann_json::nlohmann_json lua54_st
 
 if(WIN32)
     target_link_libraries(memforge_core PUBLIC ws2_32)
+elseif(APPLE)
+    # pthread lives in libSystem on macOS/iOS; FindThreads' try_compile is unreliable when cross-compiling for iOS.
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(memforge_core PUBLIC Threads::Threads)
@@ -131,6 +140,9 @@ if(MEMFORGE_BUILD_IOS_DYLIB OR IOS)
         XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "15.0"
         XCODE_ATTRIBUTE_SWIFT_VERSION "5.0"
         XCODE_ATTRIBUTE_CLANG_ENABLE_MODULES "YES"
+        XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC "YES"
+        XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
+        XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO"
         XCODE_ATTRIBUTE_SWIFT_OBJC_BRIDGING_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/bridge/MemForge-Bridging-Header.h"
         XCODE_ATTRIBUTE_HEADER_SEARCH_PATHS "${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/third_party"
     )
@@ -138,9 +150,11 @@ if(MEMFORGE_BUILD_IOS_DYLIB OR IOS)
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
     )
-    target_compile_options(MemForge PRIVATE
-        $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
-    )
+    # ARC for Objective-C++ is enabled through the Xcode build setting above (CLANG_ENABLE_OBJC_ARC);
+    # $<COMPILE_LANGUAGE:...> is not usable in multi-language targets with the Xcode generator.
+    if(NOT CMAKE_GENERATOR STREQUAL "Xcode")
+        target_compile_options(MemForge PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+    endif()
     target_link_libraries(MemForge PRIVATE
         memforge_core
         "-framework Foundation"

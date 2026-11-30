@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -77,6 +78,12 @@ private:
     std::atomic<uint16_t> bound_port_{0};
     intptr_t listen_sock_ = -1;
     std::thread server_thread_;
+
+    // Detached per-connection threads are tracked so stop()/~McpServer() can wait for them
+    // and no handler ever touches a destroyed server instance.
+    std::mutex clients_mutex_;
+    std::condition_variable clients_cv_;
+    size_t active_clients_ = 0;
 
     std::vector<ToolSpec> tools_;
     std::unordered_map<std::string, size_t> tool_index_;

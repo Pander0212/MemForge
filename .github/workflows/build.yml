@@ -4,12 +4,15 @@ on:
   push:
     branches: [ main ]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   host-tests:
     name: Host Core + Lua + MCP Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         os: [ ubuntu-latest, windows-latest, macos-latest ]
     steps:
@@ -24,11 +27,12 @@ jobs:
         run: cmake --build build --config Release --parallel
 
       - name: Run Unit Tests
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release --output-on-failure --timeout 120
 
   ios-dylib:
     name: Build Injectable MemForge.dylib (iOS arm64)
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
