@@ -1,0 +1,44 @@
+name: MemForge Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  host-tests:
+    name: Host Core + Lua + MCP Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMEMFORGE_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Run Unit Tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  ios-dylib:
+    name: Build Injectable MemForge.dylib (iOS arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build MemForge.dylib (arm64)
+        run: bash scripts/build_ios.sh Release
+
+      - name: Upload MemForge.dylib Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MemForge-iOS-arm64-dylib
+          path: dist/MemForge.dylib
