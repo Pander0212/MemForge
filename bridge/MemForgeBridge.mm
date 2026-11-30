@@ -18,6 +18,13 @@ Result<void> install_ios_speed_hack(HookManager& mgr);
 void poll_titanox_log_file();
 }
 
+// Never returns nil: stringWithUTF8String: yields nil for invalid UTF-8, which would crash
+// when placed into collection literals.
+static NSString *MFNS(const std::string& s) {
+    NSString *r = [NSString stringWithUTF8String:s.c_str()];
+    return r ?: @"";
+}
+
 // Forward declaration to Swift overlay installer (defined in ui/MemForgeOverlay.swift)
 extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
 
@@ -75,7 +82,7 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
         return b64 ? b64.UTF8String : "";
     };
     ph.toast = [](const std::string& msg) {
-        NSString *text = [NSString stringWithUTF8String:msg.c_str()];
+        NSString *text = MFNS(msg);
         dispatch_async(dispatch_get_main_queue(), ^{
             [[NSNotificationCenter defaultCenter] postNotificationName:@"MemForgeToastNotification"
                                                                 object:nil
@@ -95,7 +102,7 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
         __block BOOL approved = NO;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         NSString *title = [NSString stringWithFormat:@"MemForge MCP Write: %s", tool.c_str()];
-        NSString *body  = [NSString stringWithUTF8String:args.dump(2).c_str()];
+        NSString *body  = MFNS(args.dump(2));
         dispatch_async(dispatch_get_main_queue(), ^{
             UIWindowScene *scene = nil;
             for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
@@ -154,7 +161,7 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
 }
 
 - (NSString *)mcpAuthToken {
-    return _mcp ? [NSString stringWithUTF8String:_mcp->auth_token().c_str()] : @"";
+    return _mcp ? MFNS(_mcp->auth_token()) : @"";
 }
 
 - (BOOL)isMcpRunning { return _mcp && _mcp->is_running(); }
@@ -172,15 +179,15 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
 }
 
 - (NSString *)bundleIdentifier {
-    return _runtime ? [NSString stringWithUTF8String:_runtime->config().bundle_id.c_str()] : @"";
+    return _runtime ? MFNS(_runtime->config().bundle_id) : @"";
 }
 
 - (NSString *)detectedEngineName {
-    return _runtime ? [NSString stringWithUTF8String:_runtime->engines().active_adapter().name().c_str()] : @"Unknown";
+    return _runtime ? MFNS(_runtime->engines().active_adapter().name()) : @"Unknown";
 }
 
 - (NSString *)activeWriteMethod {
-    return _runtime ? [NSString stringWithUTF8String:memforge::write_method_to_string(_runtime->memory().write_method()).c_str()] : @"got";
+    return _runtime ? MFNS(memforge::write_method_to_string(_runtime->memory().write_method())) : @"got";
 }
 
 - (void)setWriteMethod:(NSString *)method {
@@ -254,22 +261,28 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     if (!_runtime) return arr;
     for (const auto& h : _runtime->scanner().get_results(static_cast<size_t>(offset), static_cast<size_t>(limit))) {
         [arr addObject:@{
-            @"address": [NSString stringWithUTF8String:memforge::hex_address(h.address).c_str()],
-            @"hex": [NSString stringWithUTF8String:memforge::bytes_to_hex(h.value_bytes).c_str()]
+            @"address": MFNS(memforge::hex_address(h.address)),
+            @"hex": MFNS(memforge::bytes_to_hex(h.value_bytes))
         }];
     }
     return arr;
 }
 
 - (BOOL)writeValue:(NSString *)value type:(NSString *)type atAddressHex:(NSString *)addrHex error:(NSError **)error {
-    if (!_runtime) return NO;
-    auto addr = static_cast<memforge::Address>(std::stoull(addrHex.UTF8String, nullptr, 0));
+    if (!_runtime || addrHex.length == 0 || !value || !type) return NO;
+    memforge::Address addr = 0;
+    try {
+        addr = static_cast<memforge::Address>(std::stoull(addrHex.UTF8String, nullptr, 0));
+    } catch (...) {
+        if (error) *error = [NSError errorWithDomain:@"MemForge" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Invalid address"}];
+        return NO;
+    }
     auto vt = memforge::value_type_from_string(type.UTF8String).value_or(memforge::ValueType::Int32);
     auto enc = memforge::scanner::MemoryScanner::encode_value(vt, value.UTF8String);
     if (!enc) return NO;
     auto r = _runtime->memory().write_bytes(addr, enc.value(), "ui_write", true);
     if (!r && error) {
-        *error = [NSError errorWithDomain:@"MemForge" code:1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:r.error().message.c_str()]}];
+        *error = [NSError errorWithDomain:@"MemForge" code:1 userInfo:@{NSLocalizedDescriptionKey: MFNS(r.error().message)}];
     }
     return r.is_ok();
 }
@@ -279,8 +292,8 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     try {
         auto addr = static_cast<memforge::Address>(std::stoull(addrHex.UTF8String, nullptr, 0));
         auto r = _runtime->memory().read_bytes(addr, static_cast<size_t>(MAX(16, MIN(length, 2048))));
-        if (!r) return [NSString stringWithUTF8String:r.error().message.c_str()];
-        return [NSString stringWithUTF8String:memforge::bytes_to_hex(r.value()).c_str()];
+        if (!r) return MFNS(r.error().message);
+        return MFNS(memforge::bytes_to_hex(r.value()));
     } catch (...) {
         return @"Invalid address";
     }
@@ -296,9 +309,9 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     opts.binary_name = _runtime->config().il2cpp_binary_name;
     opts.gen_script = _runtime->config().il2cpp_gen_script;
     auto r = _runtime->il2cpp().dump(opts);
-    if (!r) return @{@"error": [NSString stringWithUTF8String:r.error().message.c_str()]};
+    if (!r) return @{@"error": MFNS(r.error().message)};
     return @{
-        @"path": [NSString stringWithUTF8String:r.value().dump_cs_path.c_str()],
+        @"path": MFNS(r.value().dump_cs_path),
         @"classes": @(r.value().class_count),
         @"fields": @(r.value().field_count),
         @"methods": @(r.value().method_count)
@@ -309,12 +322,12 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     NSMutableArray *out = [NSMutableArray array];
     if (!_runtime) return out;
     auto r = _runtime->il2cpp().search_dump(query ? query.UTF8String : "", 100);
-    if (!r) return out;
+    if (!r || !r.value().contains("matches") || !r.value()["matches"].is_array()) return out;
     for (const auto& m : r.value()["matches"]) {
         [out addObject:@{
-            @"kind": [NSString stringWithUTF8String:m.value("kind", "").c_str()],
-            @"class": [NSString stringWithUTF8String:m.value("class", "").c_str()],
-            @"name": [NSString stringWithUTF8String:m.value("name", "").c_str()],
+            @"kind": MFNS(m.value("kind", "")),
+            @"class": MFNS(m.value("class", "")),
+            @"name": MFNS(m.value("name", "")),
             @"offset": @(m.value("offset", 0ULL))
         }];
     }
@@ -325,8 +338,8 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     NSMutableArray *arr = [NSMutableArray array];
     if (!_runtime) return arr;
     for (const auto& s : _runtime->lua().list_scripts()) {
-        [arr addObject:@{@"name": [NSString stringWithUTF8String:s.name.c_str()],
-                         @"path": [NSString stringWithUTF8String:s.path.c_str()]}];
+        [arr addObject:@{@"name": MFNS(s.name),
+                         @"path": MFNS(s.path)}];
     }
     return arr;
 }
@@ -334,7 +347,7 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
 - (NSString *)getLuaScript:(NSString *)name {
     if (!_runtime || !name) return @"";
     auto r = _runtime->lua().get_script(name.UTF8String);
-    return r ? [NSString stringWithUTF8String:r.value().c_str()] : @"";
+    return r ? MFNS(r.value()) : @"";
 }
 
 - (BOOL)saveLuaScript:(NSString *)name code:(NSString *)code {
@@ -345,7 +358,7 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
 - (NSString *)runLuaCode:(NSString *)code name:(NSString *)name {
     if (!_runtime || !code) return @"";
     auto r = _runtime->lua().run_code(code.UTF8String, name ? name.UTF8String : "<editor>");
-    return r ? [NSString stringWithUTF8String:r.value().c_str()] : @"";
+    return r ? MFNS(r.value()) : @"";
 }
 
 - (NSDictionary<NSString *, id> *)luaRunStatus:(NSString *)runId {
@@ -353,8 +366,8 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     auto r = _runtime->lua().status(runId.UTF8String);
     if (!r) return @{@"state": @"unknown"};
     return @{
-        @"state": [NSString stringWithUTF8String:r.value().state.c_str()],
-        @"error": [NSString stringWithUTF8String:r.value().error_message.c_str()],
+        @"state": MFNS(r.value().state),
+        @"error": MFNS(r.value().error_message),
         @"line": @(r.value().error_line)
     };
 }
@@ -377,7 +390,7 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
 - (NSString *)exportModMenuJSON {
     if (!_runtime) return @"{}";
     std::string s = _runtime->offsets().to_json(_runtime->offsets().active_table()).dump(2);
-    return [NSString stringWithUTF8String:s.c_str()];
+    return MFNS(s);
 }
 
 - (BOOL)importModMenuJSON:(NSString *)json {
@@ -398,10 +411,10 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     if (!_runtime) return arr;
     for (const auto& e : _runtime->offsets().active_table().entries) {
         [arr addObject:@{
-            @"id": [NSString stringWithUTF8String:e.id.c_str()],
-            @"label": [NSString stringWithUTF8String:e.label.c_str()],
-            @"category": [NSString stringWithUTF8String:e.category.c_str()],
-            @"kind": [NSString stringWithUTF8String:e.kind.c_str()],
+            @"id": MFNS(e.id),
+            @"label": MFNS(e.label),
+            @"category": MFNS(e.category),
+            @"kind": MFNS(e.kind),
             @"enabled": @(e.enabled)
         }];
     }

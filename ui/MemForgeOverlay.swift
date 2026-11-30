@@ -304,6 +304,22 @@ struct LuaTabView: View {
     }
 }
 
+/// iOS 15-compatible replacement for `LabeledContent` (which requires iOS 16).
+struct MemForgeInfoRow: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(value)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+}
+
 struct McpSettingsTabView: View {
     @State private var allowLAN = MemForgeBridge.shared.allowLAN()
     @State private var confirmWrites = MemForgeBridge.shared.requireWriteConfirmation()
@@ -313,8 +329,8 @@ struct McpSettingsTabView: View {
     var body: some View {
         Form {
             Section("MCP Server") {
-                LabeledContent("Status", value: MemForgeBridge.shared.isMcpRunning() ? "Running" : "Stopped")
-                LabeledContent("Endpoint", value: MemForgeBridge.shared.mcpEndpointURL())
+                MemForgeInfoRow(title: "Status", value: MemForgeBridge.shared.isMcpRunning() ? "Running" : "Stopped")
+                MemForgeInfoRow(title: "Endpoint", value: MemForgeBridge.shared.mcpEndpointURL())
                 VStack(alignment: .leading) {
                     Text("Bearer Token (tap to copy)").font(.caption).foregroundColor(.secondary)
                     Text(MemForgeBridge.shared.mcpAuthToken())
