@@ -6,6 +6,16 @@
 
 #include <thread>
 
+// The third-party IL2CPP resolver headers use these without including them themselves.
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
 #if __has_include("third_party/ios-il2cpp-resolver/IL2CPP_Resolver.hpp")
 #include "third_party/ios-il2cpp-resolver/IL2CPP_Resolver.hpp"
 #define MEMFORGE_HAS_IL2CPP_RESOLVER 1
