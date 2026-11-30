@@ -43,7 +43,7 @@ void lua_cancel_and_timeout_hook(lua_State* L, lua_Debug*) {
 }
 
 nlohmann::json sol_object_to_json(const sol::object& obj) {
-    if (!obj.valid() || obj.is<sol::nil_t>()) return nullptr;
+    if (!obj.valid() || obj.is<sol::lua_nil_t>()) return nullptr;
     if (obj.is<bool>()) return obj.as<bool>();
     if (obj.is<int64_t>()) return obj.as<int64_t>();
     if (obj.is<double>()) return obj.as<double>();
@@ -297,19 +297,19 @@ static void bind_memforge_api(sol::state& lua,
     mem_tbl.set_function("read", [&mem](uint64_t addr, const std::string& type_s, sol::this_state s) -> sol::object {
         sol::state_view sv(s);
         auto vt_opt = value_type_from_string(type_s);
-        if (!vt_opt) return sol::nil;
+        if (!vt_opt) return sol::lua_nil;
         ValueType vt = *vt_opt;
         if (vt == ValueType::StringUTF8) {
             auto r = mem.read_string_utf8(static_cast<Address>(addr));
-            return r ? sol::make_object(sv, r.value()) : sol::nil;
+            return r ? sol::make_object(sv, r.value()) : sol::lua_nil;
         }
         if (vt == ValueType::StringUTF16) {
             auto r = mem.read_string_utf16(static_cast<Address>(addr));
-            return r ? sol::make_object(sv, r.value()) : sol::nil;
+            return r ? sol::make_object(sv, r.value()) : sol::lua_nil;
         }
         Size sz = value_type_size(vt);
         auto raw = mem.read_bytes(static_cast<Address>(addr), sz);
-        if (!raw) return sol::nil;
+        if (!raw) return sol::lua_nil;
         const auto& b = raw.value();
         switch (vt) {
             case ValueType::Int8:    { int8_t v=0; std::memcpy(&v, b.data(), 1); return sol::make_object(sv, v); }
@@ -326,7 +326,7 @@ static void bind_memforge_api(sol::state& lua,
             case ValueType::Vector2: { Vector2 v{}; std::memcpy(&v, b.data(), 8); return sol::make_object(sv, v); }
             case ValueType::Vector3: { Vector3 v{}; std::memcpy(&v, b.data(), 12); return sol::make_object(sv, v); }
             case ValueType::Quaternion: { Quaternion v{}; std::memcpy(&v, b.data(), 16); return sol::make_object(sv, v); }
-            default: return sol::nil;
+            default: return sol::lua_nil;
         }
     });
 
@@ -412,7 +412,7 @@ static void bind_memforge_api(sol::state& lua,
     mod_tbl.set_function("base", [&mem](const std::string& name, sol::this_state s) -> sol::object {
         sol::state_view sv(s);
         auto m = mem.get_module(name);
-        if (!m) return sol::nil;
+        if (!m) return sol::lua_nil;
         return sol::make_object(sv, static_cast<uint64_t>(m->base));
     });
 
@@ -421,7 +421,7 @@ static void bind_memforge_api(sol::state& lua,
     il_tbl.set_function("class", [&il2cpp](const std::string& name, sol::this_state s) -> sol::object {
         sol::state_view sv(s);
         auto r = il2cpp.find_class(name);
-        if (!r) return sol::nil;
+        if (!r) return sol::lua_nil;
         sol::table t = sv.create_table();
         t["full_name"] = r.value().full_name;
         t["assembly"] = r.value().assembly_name;
@@ -431,7 +431,7 @@ static void bind_memforge_api(sol::state& lua,
     il_tbl.set_function("field", [&il2cpp](const std::string& cls, const std::string& field, sol::optional<uint64_t> obj, sol::this_state s) -> sol::object {
         sol::state_view sv(s);
         auto r = il2cpp.get_field(cls, field, static_cast<Address>(obj.value_or(0)));
-        if (!r) return sol::nil;
+        if (!r) return sol::lua_nil;
         return sol::make_object(sv, r.value().value("value", ""));
     });
     il_tbl.set_function("set_field", [&il2cpp](const std::string& cls, const std::string& field, const std::string& val, sol::optional<uint64_t> obj) -> std::tuple<bool, std::string> {
@@ -442,11 +442,11 @@ static void bind_memforge_api(sol::state& lua,
     il_tbl.set_function("method", [&il2cpp](const std::string& cls, const std::string& method, sol::this_state s) -> sol::object {
         sol::state_view sv(s);
         auto r = il2cpp.find_class(cls);
-        if (!r) return sol::nil;
+        if (!r) return sol::lua_nil;
         for (const auto& m : r.value().methods) {
             if (m.name == method) return sol::make_object(sv, static_cast<uint64_t>(m.rva));
         }
-        return sol::nil;
+        return sol::lua_nil;
     });
     il_tbl.set_function("call", [&il2cpp](const std::string& cls, const std::string& method, uint64_t obj, sol::variadic_args va) -> bool {
         std::vector<std::string> args;
