@@ -2,11 +2,44 @@
 import SwiftUI
 import UIKit
 
+/// Shared interactive state so the pass-through window knows which screen
+/// regions are "live": only the floating button while the panel is closed, and
+/// the whole overlay while it is open. Kept outside SwiftUI so `hitTest` (called
+/// by UIKit on every touch) can read it synchronously.
+final class MemForgeOverlayState: ObservableObject {
+    static let shared = MemForgeOverlayState()
+    @Published var panelOpen = false
+    /// Button centre in window coordinates; stays in sync while being dragged.
+    @Published var buttonCenter = CGPoint(x: 44, y: 160)
+    let buttonDiameter: CGFloat = 52
+}
+
 /// Pass-through UIWindow hosting the floating draggable MemForge button & overlay panel.
 final class MemForgePassthroughWindow: UIWindow {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard let hit = super.hitTest(point, with: event) else { return nil }
-        return hit == rootViewController?.view ? nil : hit
+        let state = MemForgeOverlayState.shared
+
+        // Panel open: the dimming layer + panel must receive every touch
+        // (taps outside the panel dismiss it, taps inside drive the controls).
+        if state.panelOpen {
+            return super.hitTest(point, with: event)
+        }
+
+        // Panel closed: ONLY the floating button is interactive; everything else
+        // passes through to the game underneath.
+        //
+        // NOTE: a SwiftUI UIHostingView returns ITSELF as the hit view for its
+        // own controls, so the previous `hit == rootViewController.view ? nil`
+        // check swallowed the button tap as well and the menu never opened.
+        // We therefore gate on the button's actual frame instead.
+        let d = state.buttonDiameter
+        let touchRect = CGRect(x: state.buttonCenter.x - d / 2 - 10,
+                               y: state.buttonCenter.y - d / 2 - 10,
+                               width: d + 20, height: d + 20)
+        if touchRect.contains(point) {
+            return super.hitTest(point, with: event)
+        }
+        return nil // pass through to the game
     }
 }
 
@@ -34,17 +67,16 @@ public func MemForgeInstallOverlayWindow() {
 }
 
 struct MemForgeOverlayRootView: View {
-    @State private var panelOpen = false
-    @State private var buttonPos = CGPoint(x: 44, y: 160)
+    @ObservedObject private var state = MemForgeOverlayState.shared
     @State private var toastText: String?
 
     var body: some View {
         ZStack {
-            if panelOpen {
+            if state.panelOpen {
                 Color.black.opacity(0.35)
                     .ignoresSafeArea()
-                    .onTapGesture { panelOpen = false }
-                MemForgePanelView(isOpen: $panelOpen)
+                    .onTapGesture { state.panelOpen = false }
+                MemForgePanelView(isOpen: $state.panelOpen)
                     .frame(maxWidth: 420, maxHeight: 620)
                     .background(.ultraThinMaterial)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -53,21 +85,23 @@ struct MemForgeOverlayRootView: View {
             }
 
             // Floating draggable trigger button
-            Button(action: { withAnimation(.spring()) { panelOpen.toggle() } }) {
+            Button(action: { withAnimation(.spring()) { state.panelOpen.toggle() } }) {
                 ZStack {
                     Circle()
                         .fill(LinearGradient(colors: [.blue, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
                         .frame(width: 52, height: 52)
                         .shadow(color: .black.opacity(0.4), radius: 6)
-                    Image(systemName: panelOpen ? "xmark" : "cpu.fill")
+                    Image(systemName: state.panelOpen ? "xmark" : "cpu.fill")
                         .font(.system(size: 20, weight: .bold))
                         .foregroundColor(.white)
                 }
             }
-            .position(buttonPos)
-            .gesture(
-                DragGesture()
-                    .onChanged { v in buttonPos = v.location }
+            .position(state.buttonCenter)
+            // simultaneousGesture + a non-zero minimumDistance keeps a plain tap
+            // flowing to the Button (toggles the menu) while still allowing drag.
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { v in state.buttonCenter = v.location }
             )
 
             if let toast = toastText {
