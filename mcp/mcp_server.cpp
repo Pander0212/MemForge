@@ -385,7 +385,7 @@ void McpServer::handle_client_socket(intptr_t raw_sock) {
             {"tools", tools_.size()},
             {"resources", resources_.size()}
         };
-        send_all(build_http_response(200, "OK", "application/json", h.dump()));
+        send_all(build_http_response(200, "OK", "application/json", h.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)));
         close_native_socket(cs);
         return;
     }
@@ -449,10 +449,10 @@ void McpServer::handle_client_socket(intptr_t raw_sock) {
                              headers["accept"].find("text/event-stream") != std::string::npos &&
                              headers["accept"].find("application/json") == std::string::npos;
             if (wants_sse) {
-                std::string ev = "event: message\ndata: " + resp.dump() + "\n\n";
+                std::string ev = "event: message\ndata: " + resp.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n\n";
                 send_all(build_http_response(200, "OK", "text/event-stream", ev));
             } else {
-                send_all(build_http_response(200, "OK", "application/json", resp.dump()));
+                send_all(build_http_response(200, "OK", "application/json", resp.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)));
             }
         } catch (const std::exception& ex) {
             nlohmann::json err = {
@@ -560,7 +560,7 @@ nlohmann::json McpServer::handle_jsonrpc(const nlohmann::json& request, bool aut
                 {"id", id},
                 {"result", {
                     {"isError", true},
-                    {"content", {{{"type", "text"}, {"text", err_payload.dump(2)}}}}
+                    {"content", {{{"type", "text"}, {"text", err_payload.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)}}}}
                 }}
             };
         }
@@ -570,7 +570,7 @@ nlohmann::json McpServer::handle_jsonrpc(const nlohmann::json& request, bool aut
             {"id", id},
             {"result", {
                 {"isError", false},
-                {"content", {{{"type", "text"}, {"text", res.value().dump(2)}}}},
+                {"content", {{{"type", "text"}, {"text", res.value().dump(2, ' ', false, nlohmann::json::error_handler_t::replace)}}}},
                 {"structuredContent", res.value()}
             }}
         };

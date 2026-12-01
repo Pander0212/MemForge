@@ -8,6 +8,9 @@
 #include "core/hook/hook_manager.hpp"
 #include "core/common/logger.hpp"
 
+#include <cmath>
+#include <mutex>
+
 #if __has_include("third_party/titanox/libtitanox/libtitanox/libtitanox.h")
 #import "third_party/titanox/libtitanox/libtitanox/libtitanox.h"
 #define MEMFORGE_HAS_TITANOX 1
@@ -22,26 +25,67 @@ uint64_t (*orig_mach_absolute_time)(void) = nullptr;
 CFTimeInterval (*orig_CACurrentMediaTime)(void) = nullptr;
 int (*orig_gettimeofday)(struct timeval*, void*) = nullptr;
 
+/// Per-clock-source monotonic time scaler. Each clock source (mach ticks, Quartz
+/// seconds, wall-clock) has its OWN epoch and unit, so each needs its own anchor.
+/// The previous code funnelled all three into one shared anchor in HookManager,
+/// mixing e.g. wall-clock nanoseconds (~1.8e18) with raw mach ticks (~1e10); the
+/// resulting virtual time jumped by astronomical amounts between calls and froze
+/// the game. Keeping anchors per source — and always advancing at 1x while the
+/// hack is off — yields a continuous, monotonic virtual clock in native units.
+struct TimeScaler {
+    std::mutex  m;
+    bool        init = false;
+    long double anchor_raw = 0.0L;
+    long double anchor_virtual = 0.0L;
+
+    long double scale(long double raw, double mult) {
+        std::lock_guard<std::mutex> lk(m);
+        if (!init) {
+            init = true;
+            anchor_raw = raw;
+            anchor_virtual = raw;
+            return raw;
+        }
+        long double delta = raw - anchor_raw;
+        if (delta < 0.0L) delta = 0.0L; // never let the virtual clock run backwards
+        long double virt = anchor_virtual + delta * static_cast<long double>(mult);
+        anchor_raw = raw;
+        anchor_virtual = virt;
+        return virt;
+    }
+};
+
+TimeScaler g_mach_scaler;
+TimeScaler g_cac_scaler;
+TimeScaler g_gtod_scaler;
+
+inline double current_mult() {
+    if (!g_speed_hook_mgr) return 1.0;
+    return g_speed_hook_mgr->is_speed_hack_active() ? g_speed_hook_mgr->speed_multiplier() : 1.0;
+}
+
 uint64_t hooked_mach_absolute_time(void) {
     uint64_t raw = orig_mach_absolute_time ? orig_mach_absolute_time() : 0;
-    if (!g_speed_hook_mgr || !g_speed_hook_mgr->is_speed_hack_active()) return raw;
-    return static_cast<uint64_t>(g_speed_hook_mgr->scale_elapsed_ns(static_cast<int64_t>(raw)));
+    if (!g_speed_hook_mgr) return raw;
+    // Scaling raw ticks by a dimensionless multiplier is unit-correct (the
+    // timebase ratio cancels), so no mach_timebase conversion is needed.
+    return static_cast<uint64_t>(g_mach_scaler.scale(static_cast<long double>(raw), current_mult()));
 }
 
 CFTimeInterval hooked_CACurrentMediaTime(void) {
     CFTimeInterval raw = orig_CACurrentMediaTime ? orig_CACurrentMediaTime() : 0.0;
-    if (!g_speed_hook_mgr || !g_speed_hook_mgr->is_speed_hack_active()) return raw;
-    int64_t ns = static_cast<int64_t>(raw * 1e9);
-    return static_cast<CFTimeInterval>(g_speed_hook_mgr->scale_elapsed_ns(ns)) / 1e9;
+    if (!g_speed_hook_mgr) return raw;
+    return static_cast<CFTimeInterval>(g_cac_scaler.scale(static_cast<long double>(raw), current_mult()));
 }
 
 int hooked_gettimeofday(struct timeval* tv, void* tz) {
     int rc = orig_gettimeofday ? orig_gettimeofday(tv, tz) : -1;
-    if (rc == 0 && tv && g_speed_hook_mgr && g_speed_hook_mgr->is_speed_hack_active()) {
-        int64_t raw_ns = static_cast<int64_t>(tv->tv_sec) * 1000000000LL + static_cast<int64_t>(tv->tv_usec) * 1000LL;
-        int64_t scaled = g_speed_hook_mgr->scale_elapsed_ns(raw_ns);
-        tv->tv_sec = static_cast<time_t>(scaled / 1000000000LL);
-        tv->tv_usec = static_cast<suseconds_t>((scaled % 1000000000LL) / 1000LL);
+    if (rc == 0 && tv && g_speed_hook_mgr) {
+        long double raw_ns = static_cast<long double>(tv->tv_sec) * 1000000000.0L +
+                             static_cast<long double>(tv->tv_usec) * 1000.0L;
+        long double scaled = g_gtod_scaler.scale(raw_ns, current_mult());
+        tv->tv_sec  = static_cast<time_t>(scaled / 1000000000.0L);
+        tv->tv_usec = static_cast<suseconds_t>(fmodl(scaled, 1000000000.0L) / 1000.0L);
     }
     return rc;
 }

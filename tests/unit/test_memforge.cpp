@@ -792,6 +792,36 @@ void test_jailbreak_detection_false_positive_defaults() {
     EXPECT_TRUE(!st.should_mask_env("HOME"));
 }
 
+// Regression for the on-device IL2CPP "Dump Runtime" crash: live il2cpp class/
+// field/method names can contain invalid UTF-8, which made nlohmann::json::dump()
+// throw type_error.316 and abort the host app. register_class must scrub them and
+// serialization must never throw.
+void test_il2cpp_invalid_utf8_dump_safe() {
+    std::cout << "-- Running test_il2cpp_invalid_utf8_dump_safe...\n";
+
+    // Direct sanitizer behaviour: invalid bytes -> '?', valid UTF-8 preserved.
+    EXPECT_EQ(il2cpp::Il2CppManager::sanitize_utf8(std::string("A\xFF" "B")), std::string("A?B"));
+    std::string cafe = "caf\xC3\xA9"; // "café" in valid UTF-8
+    EXPECT_EQ(il2cpp::Il2CppManager::sanitize_utf8(cafe), cafe);
+
+    TestFixture f;
+    il2cpp::Il2CppClassDesc c;
+    c.assembly_name  = "Assembly-CSharp.dll";
+    c.namespace_name = "Game";
+    c.name           = std::string("Bad\xFF\xFEName");
+    c.fields  = { { std::string("gold\x80"), "Int32", 0, false, "", {}, "", 0 } };
+    c.methods = { { std::string("Get\xEDGold"), "Int32", {}, {}, 0x100, 0, false } };
+    f.rt->il2cpp().register_class(c);
+
+    // Dump + search serialize those names; neither may throw/abort now.
+    il2cpp::Il2CppDumpOptions opts;
+    opts.gen_script = true;
+    auto d = f.rt->il2cpp().dump(opts);
+    EXPECT_TRUE(d.is_ok());
+    auto s = f.rt->il2cpp().search_dump("Bad");
+    EXPECT_TRUE(s.is_ok());
+}
+
 } // namespace
 
 int main() {
@@ -803,6 +833,7 @@ int main() {
     test_stealth_anti_tamper_layer();
     test_il2cpp_thread_attach_guard();
     test_jailbreak_detection_false_positive_defaults();
+    test_il2cpp_invalid_utf8_dump_safe();
 
     std::cout << "\n========================================\n"
               << "MemForge Tests Finished: " << g_passed << " passed, " << g_failed << " failed.\n"

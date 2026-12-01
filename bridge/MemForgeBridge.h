@@ -33,6 +33,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// Scanner & Memory
 - (NSInteger)firstScanValue:(NSString *)value type:(NSString *)type mode:(NSString *)mode;
 - (NSInteger)nextScanValue:(NSString *)value type:(NSString *)type mode:(NSString *)mode;
+/// Auto-detect scan: tries int32, float, int64, double and returns the first type
+/// that produces hits. Result: @{@"count": NSNumber, @"type": NSString}.
+- (NSDictionary<NSString *, id> *)firstScanAuto:(NSString *)value;
+/// Current number of live scan results held by the C++ scanner (survives the
+/// SwiftUI menu being closed/reopened).
+- (NSInteger)scanResultCount;
 - (NSArray<NSDictionary<NSString *, NSString *> *> *)scanResultsOffset:(NSInteger)offset limit:(NSInteger)limit;
 - (BOOL)writeValue:(NSString *)value type:(NSString *)type atAddressHex:(NSString *)addrHex error:(NSError **)error;
 - (NSString *)readHexDumpAtAddressHex:(NSString *)addrHex length:(NSInteger)length;

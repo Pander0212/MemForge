@@ -134,6 +134,11 @@ public:
     /// Returns true if class belongs to UnityEngine/System runtime (should not be patched).
     static bool is_protected_runtime_class(const std::string& full_name);
 
+    /// Replaces any invalid UTF-8 byte sequences with '?'. Live il2cpp metadata
+    /// names can contain non-UTF-8 bytes; feeding those to nlohmann::json::dump()
+    /// (strict by default) throws type_error.316 and aborts the host app.
+    static std::string sanitize_utf8(const std::string& in);
+
     /// Classify field name into semantic analysisHints (currency, health, combat, speed).
     static std::vector<std::string> infer_analysis_hints(const std::string& field_name,
                                                          const std::string& type_name);

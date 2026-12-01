@@ -3,6 +3,7 @@
 #include "core/mem/darwin_mach_backend.hpp"
 #include "core/common/logger.hpp"
 
+#import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <TargetConditionals.h>
@@ -299,10 +300,39 @@ Result<void> DarwinMachBackend::rebind_got_symbol(const std::string& symbol_name
     reb.name = symbol_name.c_str();
     reb.replacement = replacement;
     reb.replaced = out_original;
-    int rc = rebind_symbols(&reb, 1);
-    if (rc != 0) {
-        return Result<void>::err("FISHHOOK_FAILED", "rebind_symbols returned " + std::to_string(rc),
-                                 "Confirm symbol is exported and referenced via lazy/non-lazy pointer table");
+
+    // Do NOT use the global rebind_symbols(): it walks EVERY loaded image, and
+    // on iOS 15+ fishhook faults (SIGSEGV in perform_rebinding_with_section)
+    // while parsing dyld-shared-cache system images that use the chained-fixups
+    // linkedit format. Restrict rebinding to the main executable and the app
+    // bundle's own frameworks (main binary + UnityFramework etc.) — that is
+    // where the game's call sites live, and those are regular Mach-O images.
+    std::string bundle_dir;
+    @autoreleasepool {
+        NSString* bp = [[NSBundle mainBundle] bundlePath];
+        if (bp) bundle_dir = bp.UTF8String;
+    }
+
+    uint32_t count = _dyld_image_count();
+    int applied = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const char* name = _dyld_get_image_name(i);
+        if (!name) continue;
+        bool is_main = (i == 0);
+        bool in_bundle = !bundle_dir.empty() && std::strstr(name, bundle_dir.c_str()) != nullptr;
+        if (!is_main && !in_bundle) continue; // skip system / shared-cache images
+
+        const struct mach_header* hdr = _dyld_get_image_header(i);
+        if (!hdr) continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        rebind_symbols_image(const_cast<void*>(static_cast<const void*>(hdr)), slide, &reb, 1);
+        ++applied;
+    }
+
+    if (applied == 0) {
+        return Result<void>::err("FISHHOOK_NO_IMAGE",
+                                 "No app-bundle image found to rebind symbol " + symbol_name,
+                                 "Symbol may be inlined/commpage-resolved; GOT rebinding cannot hook it");
     }
     return Result<void>::ok();
 #else

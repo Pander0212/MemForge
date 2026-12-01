@@ -200,6 +200,7 @@ struct ScannerTabView: View {
             HStack {
                 TextField("Value", text: $query).textFieldStyle(.roundedBorder)
                 Picker("Type", selection: $type) {
+                    Text("Auto").tag("auto")
                     Text("i32").tag("int32")
                     Text("f32").tag("float")
                     Text("f64").tag("double")
@@ -209,7 +210,14 @@ struct ScannerTabView: View {
             }
             HStack {
                 Button("First") {
-                    hitCount = MemForgeBridge.shared.firstScanValue(query, type: type, mode: type == "pattern" ? "pattern" : "exact")
+                    if type == "auto" {
+                        let res = MemForgeBridge.shared.firstScanAuto(query)
+                        hitCount = (res["count"] as? NSNumber)?.intValue ?? 0
+                        // Lock in the detected type so Next/Changed refine correctly.
+                        if let detected = res["type"] as? String { type = detected }
+                    } else {
+                        hitCount = MemForgeBridge.shared.firstScanValue(query, type: type, mode: type == "pattern" ? "pattern" : "exact")
+                    }
                     hits = MemForgeBridge.shared.scanResultsOffset(0, limit: 40)
                 }.buttonStyle(.borderedProminent)
                 Button("Next") {
@@ -236,7 +244,17 @@ struct ScannerTabView: View {
                     }.buttonStyle(.bordered).font(.caption)
                 }
             }.listStyle(.plain)
-        }.padding(10)
+        }
+        .padding(10)
+        // The C++ scanner keeps results across the menu being closed/reopened;
+        // SwiftUI @State does not, so restore the hit list and count on appear.
+        .onAppear {
+            let c = MemForgeBridge.shared.scanResultCount()
+            if c > 0 {
+                hitCount = c
+                hits = MemForgeBridge.shared.scanResultsOffset(0, limit: 40)
+            }
+        }
     }
 }
 

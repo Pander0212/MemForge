@@ -73,9 +73,61 @@ Result<void> Il2CppManager::initialize_once() {
     return Result<void>::ok();
 }
 
+std::string Il2CppManager::sanitize_utf8(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    size_t i = 0, n = in.size();
+    while (i < n) {
+        unsigned char c = static_cast<unsigned char>(in[i]);
+        size_t len;
+        uint32_t cp;
+        if (c < 0x80) { out.push_back(static_cast<char>(c)); ++i; continue; }
+        else if ((c >> 5) == 0x6)  { len = 2; cp = c & 0x1Fu; }
+        else if ((c >> 4) == 0xE)  { len = 3; cp = c & 0x0Fu; }
+        else if ((c >> 3) == 0x1E) { len = 4; cp = c & 0x07u; }
+        else { out.push_back('?'); ++i; continue; }
+
+        if (i + len > n) { out.push_back('?'); ++i; continue; }
+        bool ok = true;
+        for (size_t k = 1; k < len; ++k) {
+            unsigned char cc = static_cast<unsigned char>(in[i + k]);
+            if ((cc >> 6) != 0x2) { ok = false; break; }
+            cp = (cp << 6) | (cc & 0x3Fu);
+        }
+        if (!ok) { out.push_back('?'); ++i; continue; }
+        bool valid = (len == 2 && cp >= 0x80) ||
+                     (len == 3 && cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) ||
+                     (len == 4 && cp >= 0x10000 && cp <= 0x10FFFF);
+        if (!valid) { out.push_back('?'); ++i; continue; }
+        out.append(in, i, len);
+        i += len;
+    }
+    return out;
+}
+
 void Il2CppManager::register_class(const Il2CppClassDesc& cls) {
     std::lock_guard<std::mutex> lk(mutex_);
     Il2CppClassDesc copy = cls;
+    // Scrub non-UTF-8 bytes from every runtime-derived string so downstream
+    // JSON serialization (dump.cs script.json, search results, MCP responses)
+    // cannot throw and abort the host app.
+    copy.assembly_name  = sanitize_utf8(copy.assembly_name);
+    copy.namespace_name = sanitize_utf8(copy.namespace_name);
+    copy.name           = sanitize_utf8(copy.name);
+    copy.full_name      = sanitize_utf8(copy.full_name);
+    copy.base_class     = sanitize_utf8(copy.base_class);
+    for (auto& s : copy.interfaces) s = sanitize_utf8(s);
+    for (auto& f : copy.fields) {
+        f.name            = sanitize_utf8(f.name);
+        f.type_name       = sanitize_utf8(f.type_name);
+        f.declaring_class = sanitize_utf8(f.declaring_class);
+    }
+    for (auto& m : copy.methods) {
+        m.name        = sanitize_utf8(m.name);
+        m.return_type = sanitize_utf8(m.return_type);
+        for (auto& p : m.param_types) p = sanitize_utf8(p);
+        for (auto& p : m.param_names) p = sanitize_utf8(p);
+    }
     if (copy.full_name.empty()) {
         copy.full_name = copy.namespace_name.empty() ? copy.name : (copy.namespace_name + "." + copy.name);
     }
@@ -88,7 +140,11 @@ void Il2CppManager::register_class(const Il2CppClassDesc& cls) {
 
 void Il2CppManager::register_object(const Il2CppObjectInstance& obj) {
     std::lock_guard<std::mutex> lk(mutex_);
-    objects_.push_back(obj);
+    Il2CppObjectInstance copy = obj;
+    copy.class_full_name  = sanitize_utf8(copy.class_full_name);
+    copy.game_object_name = sanitize_utf8(copy.game_object_name);
+    copy.ui_text          = sanitize_utf8(copy.ui_text);
+    objects_.push_back(std::move(copy));
 }
 
 void Il2CppManager::clear_registry() {
@@ -406,7 +462,8 @@ Result<Il2CppDumpResult> Il2CppManager::dump(const Il2CppDumpOptions& opts) {
         res.ida_py_path = (out_dir / "ida.py").string();
         nlohmann::json script_root = {{"ScriptMethod", std::move(script_methods)}};
         std::ofstream sfs(res.script_json_path, std::ios::trunc);
-        sfs << script_root.dump(2);
+        // error_handler_t::replace: never throw on stray non-UTF-8 bytes.
+        sfs << script_root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
 
         std::ofstream ifs(res.ida_py_path, std::ios::trunc);
         ifs << "# MemForge IDA Pro Symbol Importer\n"

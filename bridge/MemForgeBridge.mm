@@ -256,6 +256,31 @@ extern "C" void MemForgeInstallOverlayWindow(void) __attribute__((weak));
     return r ? static_cast<NSInteger>(r.value()) : 0;
 }
 
+- (NSDictionary<NSString *, id> *)firstScanAuto:(NSString *)value {
+    if (!_runtime || value.length == 0) return @{@"count": @0, @"type": @"int32"};
+    // Try the common numeric widths in order; return the first that hits so the
+    // user does not need to know whether the value is stored as i32/f32/i64/f64.
+    const char* candidates[] = {"int32", "float", "int64", "double"};
+    for (const char* t : candidates) {
+        memforge::scanner::ScanQuery q;
+        q.mode = memforge::scanner::ScanMode::Exact;
+        q.type = memforge::value_type_from_string(t).value_or(memforge::ValueType::Int32);
+        auto enc = memforge::scanner::MemoryScanner::encode_value(q.type, value.UTF8String);
+        if (!enc) continue;
+        q.value_bytes = std::move(enc.value());
+        auto r = _runtime->scanner().first_scan(q);
+        if (r && r.value() > 0) {
+            return @{@"count": @(static_cast<NSInteger>(r.value())), @"type": MFNS(t)};
+        }
+    }
+    return @{@"count": @0, @"type": @"int32"};
+}
+
+- (NSInteger)scanResultCount {
+    if (!_runtime) return 0;
+    return static_cast<NSInteger>(_runtime->scanner().result_count());
+}
+
 - (NSArray<NSDictionary<NSString *, NSString *> *> *)scanResultsOffset:(NSInteger)offset limit:(NSInteger)limit {
     NSMutableArray *arr = [NSMutableArray array];
     if (!_runtime) return arr;
