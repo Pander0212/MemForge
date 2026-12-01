@@ -16,6 +16,7 @@ $(DYLIB_NAME)_FILES = \
     core/stealth/ios_stealth_hooks.mm \
     core/stealth/stealth_manager.cpp \
     core/common/logger.cpp \
+    core/common/debug_trace.cpp \
     core/mem/host_memory_backend.cpp \
     core/mem/memory_manager.cpp \
     core/mem/darwin_mach_backend.mm \

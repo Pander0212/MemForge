@@ -143,6 +143,25 @@ else
     exit 1
 fi
 
+# Enable Files app ("Dateien") & iTunes/Finder File Sharing so Documents/memforge_debug.log is visible on-device
+if command -v /usr/libexec/PlistBuddy >/dev/null 2>&1; then
+    /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "${APP_DIR}/Info.plist" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "${APP_DIR}/Info.plist" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "${APP_DIR}/Info.plist" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "${APP_DIR}/Info.plist" >/dev/null 2>&1 || true
+elif command -v python3 >/dev/null 2>&1; then
+    python3 - "${APP_DIR}/Info.plist" <<'PY'
+import plistlib, sys
+p = sys.argv[1]
+with open(p, 'rb') as f:
+    d = plistlib.load(f)
+d['UIFileSharingEnabled'] = True
+d['LSSupportsOpeningDocumentsInPlace'] = True
+with open(p, 'wb') as f:
+    plistlib.dump(d, f)
+PY
+fi
+
 echo "[4/5] Re-signing frameworks and bundle (identity: ${SIGN_ID})..."
 if command -v codesign >/dev/null 2>&1; then
     codesign -f -s "${SIGN_ID}" "${DEST_DYLIB}"

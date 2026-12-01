@@ -1,3 +1,4 @@
+#include "core/common/debug_trace.hpp"
 #include "core/mem/host_memory_backend.hpp"
 #include "core/memforge_runtime.hpp"
 #include "mcp/mcp_server.hpp"
@@ -39,6 +40,9 @@ int main(int argc, char** argv) {
     cfg.app_version = "1.0.0";
     cfg.mcp_port = port;
 
+    DebugTrace::instance().init_file(cfg.storage_root + "/memforge_debug.log");
+    MF_TRACE("boot", "memforge_dummy_host starting up");
+
     MemForgeRuntime rt(backend, cfg);
     rt.memory().set_detector_neutralizer([&]() {
         game.detector().neutralize();
@@ -55,6 +59,7 @@ int main(int argc, char** argv) {
     std::cout << "MemForge Host Dummy running!\n"
               << "  MCP URL:      http://127.0.0.1:" << server.bound_port() << "/mcp\n"
               << "  Bearer Token: " << server.auth_token() << "\n"
+              << "  Debug Log:    " << DebugTrace::instance().file_path() << "\n"
               << "  Gold addr:    " << hex_address(reinterpret_cast<Address>(&game.stats()->gold))
               << " (initial=" << game.stats()->gold << ")\n"
               << "  HP addr:      " << hex_address(reinterpret_cast<Address>(&game.stats()->hp))

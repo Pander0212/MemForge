@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -32,9 +33,31 @@ enum class ScanMode {
     StringUTF16
 };
 
+enum class FreezeMode {
+    Exact,          ///< Keep value equal to frozen value (=)
+    AllowIncrease,  ///< Enforce minimum floor; allow in-game increases (>=)
+    AllowDecrease   ///< Enforce maximum ceiling; allow in-game decreases (<=)
+};
+
+inline std::string freeze_mode_to_string(FreezeMode m) {
+    switch (m) {
+        case FreezeMode::Exact:         return "=";
+        case FreezeMode::AllowIncrease: return ">=";
+        case FreezeMode::AllowDecrease: return "<=";
+    }
+    return "=";
+}
+
+inline FreezeMode freeze_mode_from_string(const std::string& s) {
+    if (s == ">=" || s == "min" || s == "allow_increase") return FreezeMode::AllowIncrease;
+    if (s == "<=" || s == "max" || s == "allow_decrease") return FreezeMode::AllowDecrease;
+    return FreezeMode::Exact;
+}
+
 struct ScanHit {
     Address              address = 0;
     std::vector<uint8_t> value_bytes;
+    ValueType            type = ValueType::Int32;
 };
 
 struct ScanQuery {
@@ -76,6 +99,7 @@ struct FreezeEntry {
     uint32_t             interval_ms = 50;
     bool                 active = true;
     std::string          label;
+    FreezeMode           mode = FreezeMode::Exact;
 };
 
 struct ValueRangeProbeResult {
@@ -122,7 +146,15 @@ public:
 
     // First scan & iterative refinement scans
     Result<size_t> first_scan(const ScanQuery& query);
-    Result<size_t> next_scan(const ScanQuery& query);
+
+    /// iGameGod / GameGuardian-style "Auto / All" scan: simultaneously scans Int32, Float32,
+    /// Int64, and Float64 in a single pass, tagging each hit with its matched ValueType so
+    /// subsequent next_scan() calls refine every candidate using its own type!
+    Result<size_t> first_scan_auto(const std::string& value_str, bool writable_only = true);
+
+    /// Refines active scan results. When `raw_value_str` is provided during an active Auto scan,
+    /// each hit is refined against `raw_value_str` encoded in that hit's own ValueType.
+    Result<size_t> next_scan(const ScanQuery& query, const std::string& raw_value_str = "");
 
     /// Direct AOB wildcard scan (e.g. "1F 20 ?? D6") across readable (or executable) regions.
     Result<std::vector<Address>> aob_scan(const std::string& pattern,
@@ -137,6 +169,8 @@ public:
     /// Access current scan hits (paged) and metadata.
     size_t result_count() const;
     bool is_spilled_to_disk() const;
+    ValueType last_scan_type() const;
+    bool is_auto_scan() const;
     std::vector<ScanHit> get_results(size_t offset = 0, size_t limit = 100) const;
     void reset_scan();
 
@@ -154,11 +188,14 @@ public:
     /// Safely probe min/max slider bounds around an address and restore original value.
     Result<ValueRangeProbeResult> value_range_probe(Address addr, ValueType type);
 
-    // Freeze Manager
+    // Freeze Manager (deduplicated per address, supports =, >=, <= modes)
     uint64_t add_freeze(Address addr, ValueType type, const std::vector<uint8_t>& value_bytes,
-                        uint32_t interval_ms = 50, const std::string& label = "");
+                        uint32_t interval_ms = 50, const std::string& label = "",
+                        FreezeMode mode = FreezeMode::Exact);
     bool remove_freeze(uint64_t id);
+    bool remove_freeze_at(Address addr);
     bool set_freeze_active(uint64_t id, bool active);
+    std::optional<FreezeEntry> get_freeze_at(Address addr) const;
     std::vector<FreezeEntry> list_freezes() const;
     void tick_freezes_once();
 
@@ -176,6 +213,7 @@ private:
     mutable std::mutex scan_mutex_;
     ScanResultStore store_;
     ValueType last_scan_type_ = ValueType::Int32;
+    bool last_scan_is_auto_ = false;
 
     mutable std::mutex freeze_mutex_;
     std::unordered_map<uint64_t, FreezeEntry> freezes_;

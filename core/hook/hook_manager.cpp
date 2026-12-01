@@ -3,6 +3,10 @@
 
 #include <cstring>
 
+#ifdef __APPLE__
+#include <objc/runtime.h>
+#endif
+
 namespace memforge::hook {
 
 HookManager::HookManager(mem::MemoryManager& mem) : mem_(mem) {}
@@ -179,16 +183,45 @@ Result<uint64_t> HookManager::hook_objc_method(const std::string& class_name,
                                  "Objective-C runtime swizzling requires iOS/Darwin",
                                  "Run this hook on an iOS target");
 #else
-    if (out_original) *out_original = nullptr;
+    Class cls = objc_getClass(class_name.c_str());
+    if (!cls) {
+        return Result<uint64_t>::err("OBJC_CLASS_NOT_FOUND",
+                                     "Objective-C class '" + class_name + "' not found",
+                                     "Verify exact class name via dump_classes");
+    }
+    std::string sel_str = selector_name;
+    bool force_class_method = false;
+    if (!sel_str.empty() && (sel_str[0] == '+' || sel_str[0] == '-')) {
+        force_class_method = (sel_str[0] == '+');
+        sel_str.erase(0, 1);
+    }
+    SEL sel = sel_registerName(sel_str.c_str());
+    Method m = force_class_method ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+    if (!m && !force_class_method) {
+        m = class_getClassMethod(cls, sel);
+    }
+    if (!m) {
+        return Result<uint64_t>::err("OBJC_METHOD_NOT_FOUND",
+                                     "Selector '" + sel_str + "' not found on class '" + class_name + "'",
+                                     "Include colons for arguments (e.g. 'setGold:')");
+    }
+
+    IMP prev = method_setImplementation(m, reinterpret_cast<IMP>(replacement));
+    if (out_original) *out_original = reinterpret_cast<void*>(prev);
+
     std::lock_guard<std::mutex> lk(mutex_);
     uint64_t id = next_id_++;
     HookRecord rec;
     rec.id = id;
     rec.type = HookType::ObjCSwizzle;
-    rec.target_name = class_name + "." + selector_name;
+    rec.target_name = class_name + "." + sel_str;
+    rec.target_address = reinterpret_cast<Address>(m);
     rec.replacement = replacement;
+    rec.original = reinterpret_cast<void*>(prev);
     rec.active = true;
     hooks_.emplace(id, std::move(rec));
+
+    Logger::instance().info("hook", "Swizzled Objective-C method " + class_name + " " + sel_str);
     return Result<uint64_t>::ok(id);
 #endif
 }
@@ -218,6 +251,12 @@ Result<void> HookManager::remove_hook(uint64_t id) {
     } else if (removed.type == HookType::Breakpoint && removed.target_address && brk_remove_fn_) {
         brk_remove_fn_(reinterpret_cast<void*>(removed.target_address));
     }
+#ifdef __APPLE__
+    else if (removed.type == HookType::ObjCSwizzle && removed.target_address && removed.original) {
+        method_setImplementation(reinterpret_cast<Method>(removed.target_address),
+                                 reinterpret_cast<IMP>(removed.original));
+    }
+#endif
 
     Logger::instance().info("hook", "Removed hook #" + std::to_string(id));
     return Result<void>::ok();

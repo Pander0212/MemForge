@@ -65,8 +65,12 @@ nlohmann::json sol_object_to_json(const sol::object& obj) {
         }
         nlohmann::json obj_j = nlohmann::json::object();
         for (auto& kv : tbl) {
-            std::string k = kv.first.is<std::string>() ? kv.first.as<std::string>()
-                                                       : std::to_string(kv.first.as<int64_t>());
+            std::string k;
+            if (kv.first.is<std::string>()) k = kv.first.as<std::string>();
+            else if (kv.first.is<int64_t>()) k = std::to_string(kv.first.as<int64_t>());
+            else if (kv.first.is<double>()) k = std::to_string(kv.first.as<double>());
+            else if (kv.first.is<bool>()) k = kv.first.as<bool>() ? "true" : "false";
+            else k = "<key>";
             obj_j[k] = sol_object_to_json(kv.second);
         }
         return obj_j;

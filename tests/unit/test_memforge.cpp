@@ -1,3 +1,4 @@
+#include "core/common/debug_trace.hpp"
 #include "core/mem/host_memory_backend.hpp"
 #include "core/memforge_runtime.hpp"
 #include "core/il2cpp/il2cpp_thread_scope.hpp"
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -822,6 +824,167 @@ void test_il2cpp_invalid_utf8_dump_safe() {
     EXPECT_TRUE(s.is_ok());
 }
 
+void test_auto_scan_and_freeze_modes() {
+    std::cout << "-- Running test_auto_scan_and_freeze_modes...\n";
+    TestFixture f;
+
+    // Strict value encoding & clean float decoding
+    EXPECT_TRUE(!scanner::MemoryScanner::encode_value(ValueType::Int32, "12.5").is_ok());
+    auto comma_float = scanner::MemoryScanner::encode_value(ValueType::Float32, "12,5");
+    EXPECT_TRUE(comma_float.is_ok());
+    EXPECT_EQ(scanner::MemoryScanner::decode_value(ValueType::Float32, comma_float.value()), std::string("12.5"));
+
+    struct MultiTypeArena {
+        int32_t int_coins = 100;
+        float   float_hp  = 100.0f;
+        int64_t big_xp    = 100;
+        double  dbl_mana  = 100.0;
+    } arena;
+
+    f.backend->register_region(MemoryRegion{
+        reinterpret_cast<Address>(&arena), sizeof(arena),
+        PROT_READ_FLAG | PROT_WRITE_FLAG, PROT_READ_FLAG | PROT_WRITE_FLAG, "MultiTypeArena"});
+
+    // 1. Auto scan finds all 4 representations of "100" simultaneously
+    auto first = f.rt->scanner().first_scan_auto("100");
+    EXPECT_TRUE(first.is_ok());
+    EXPECT_TRUE(first.value() >= 4ULL);
+    EXPECT_TRUE(f.rt->scanner().is_auto_scan());
+
+    // 2. Game updates float_hp to 75.5f -> next_scan("75.5") refines per-hit types and isolates float_hp!
+    arena.float_hp = 75.5f;
+    scanner::ScanQuery q;
+    q.mode = scanner::ScanMode::Exact;
+    q.type = ValueType::Float32;
+    auto refined = f.rt->scanner().next_scan(q, "75.5");
+    EXPECT_TRUE(refined.is_ok());
+    EXPECT_EQ(refined.value(), 1ULL);
+    auto hits = f.rt->scanner().get_results(0, 10);
+    EXPECT_EQ(hits.size(), 1ULL);
+    EXPECT_EQ(hits[0].address, reinterpret_cast<Address>(&arena.float_hp));
+    EXPECT_TRUE(hits[0].type == ValueType::Float32);
+    EXPECT_EQ(scanner::MemoryScanner::decode_value(hits[0].type, hits[0].value_bytes), std::string("75.5"));
+
+    // 3. Freeze deduplication + Exact (=), AllowIncrease (>=), AllowDecrease (<=) modes
+    auto b100 = scanner::MemoryScanner::encode_value(ValueType::Int32, "100").value();
+    auto b200 = scanner::MemoryScanner::encode_value(ValueType::Int32, "200").value();
+    Address coins_addr = reinterpret_cast<Address>(&arena.int_coins);
+
+    uint64_t fid1 = f.rt->scanner().add_freeze(coins_addr, ValueType::Int32, b100, 5000, "Coins", scanner::FreezeMode::Exact);
+    uint64_t fid2 = f.rt->scanner().add_freeze(coins_addr, ValueType::Int32, b200, 5000, "CoinsUpdated", scanner::FreezeMode::AllowIncrease);
+    EXPECT_EQ(fid1, fid2);
+    EXPECT_EQ(f.rt->scanner().list_freezes().size(), 1ULL);
+    EXPECT_TRUE(f.rt->scanner().get_freeze_at(coins_addr).has_value());
+
+    // AllowIncrease (>= 200): 350 stays 350, 50 gets clamped up to 200
+    arena.int_coins = 350;
+    f.rt->scanner().tick_freezes_once();
+    EXPECT_EQ(arena.int_coins, 350);
+
+    arena.int_coins = 50;
+    f.rt->scanner().tick_freezes_once();
+    EXPECT_EQ(arena.int_coins, 200);
+
+    // AllowDecrease (<= 200): 80 stays 80, 999 gets clamped down to 200
+    f.rt->scanner().add_freeze(coins_addr, ValueType::Int32, b200, 5000, "Cap", scanner::FreezeMode::AllowDecrease);
+    arena.int_coins = 80;
+    f.rt->scanner().tick_freezes_once();
+    EXPECT_EQ(arena.int_coins, 80);
+
+    arena.int_coins = 999;
+    f.rt->scanner().tick_freezes_once();
+    EXPECT_EQ(arena.int_coins, 200);
+
+    EXPECT_TRUE(f.rt->scanner().remove_freeze_at(coins_addr));
+    EXPECT_TRUE(!f.rt->scanner().get_freeze_at(coins_addr).has_value());
+}
+
+void test_stealth_path_boundary_and_shadow_name_false_positives() {
+    std::cout << "-- Running test_stealth_path_boundary_and_shadow_name_false_positives...\n";
+    TestFixture f;
+    auto& st = f.rt->stealth();
+    st.enable_early_anti_detection();
+
+    // Must block actual jailbreak paths
+    EXPECT_TRUE(st.intercept_path_exists("/bin/sh"));
+    EXPECT_TRUE(st.intercept_path_exists("/private/var/lib/apt/lists"));
+
+    // Must NOT block legitimate game asset paths containing "/bin/sh" as a prefix of "shaders"
+    EXPECT_TRUE(!st.intercept_path_exists("/var/containers/Bundle/Application/UUID/MyGame.app/Data/bin/shaders/main.metal"));
+    EXPECT_TRUE(!st.intercept_path_exists("/var/mobile/Containers/Data/Application/UUID/Documents/memforge_debug.log"));
+
+    // Must hide MemForge & shadow.dylib, but NEVER hide a host game named ShadowFight!
+    EXPECT_TRUE(st.should_hide_image("/var/containers/Bundle/Application/UUID/ShadowFight.app/Frameworks/MemForge.dylib"));
+    EXPECT_TRUE(st.should_hide_image("/Library/MobileSubstrate/DynamicLibraries/shadow.dylib"));
+    EXPECT_TRUE(!st.should_hide_image("/var/containers/Bundle/Application/UUID/ShadowFight.app/ShadowFight"));
+}
+
+void test_persistent_debug_log_and_mcp_regressions() {
+    std::cout << "-- Running test_persistent_debug_log_and_mcp_regressions...\n";
+    TestFixture f;
+
+    auto primary_log = (f.tmp_dir / "docs_root" / "memforge_debug.log").string();
+    auto mirror_log  = (f.tmp_dir / "docs_root" / "MemForge" / "memforge_debug.log").string();
+
+    EXPECT_TRUE(DebugTrace::instance().init_file(primary_log, /*truncate=*/true, /*force=*/true));
+    EXPECT_TRUE(DebugTrace::instance().init_mirror_file(mirror_log, /*truncate=*/true));
+    EXPECT_TRUE(DebugTrace::instance().file_ready());
+
+    Logger::instance().info("unit.marker", "Persistent log test line 42");
+    // Flood noisy stealth.event category: must NOT evict unit.marker from ring buffer
+    for (int i = 0; i < 1200; ++i) {
+        Logger::instance().info("stealth.event", "stat blocked /bin/bash");
+    }
+
+    bool found_marker_in_ring = false;
+    for (const auto& e : Logger::instance().get_entries(0, 4096)) {
+        if (e.category == "unit.marker" && e.message.find("Persistent log test line 42") != std::string::npos) {
+            found_marker_in_ring = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_marker_in_ring);
+
+    // Both primary and mirror files on disk must contain the log entry
+    {
+        std::ifstream ifs1(primary_log);
+        std::string disk1((std::istreambuf_iterator<char>(ifs1)), std::istreambuf_iterator<char>());
+        EXPECT_TRUE(disk1.find("Persistent log test line 42") != std::string::npos);
+
+        std::ifstream ifs2(mirror_log);
+        std::string disk2((std::istreambuf_iterator<char>(ifs2)), std::istreambuf_iterator<char>());
+        EXPECT_TRUE(disk2.find("Persistent log test line 42") != std::string::npos);
+    }
+
+    // Verify MCP debug_log tool, find_by_display fix, and Lua non-string table keys
+    mcp::McpServer srv(*f.rt);
+    auto call_mcp = [&](const std::string& name, const nlohmann::json& args) {
+        auto rpc = srv.handle_jsonrpc({
+            {"jsonrpc", "2.0"}, {"id", 900}, {"method", "tools/call"},
+            {"params", {{"name", name}, {"arguments", args}}}
+        });
+        EXPECT_TRUE(!rpc["result"]["isError"].get<bool>());
+        return nlohmann::json::parse(rpc["result"]["content"][0]["text"].get<std::string>());
+    };
+
+    auto dbg_json = call_mcp("debug_log", {{"tail", 25}});
+    EXPECT_TRUE(dbg_json.value("file_ready", false));
+    EXPECT_TRUE(dbg_json["lines"].is_array());
+
+    f.game.stats()->gold = 77777;
+    auto disp_json = call_mcp("find_by_display", {{"screen_text", "Coins: 77777"}});
+    EXPECT_TRUE(!disp_json["memory_candidates"].empty());
+
+    auto lua_rpc = srv.handle_jsonrpc({
+        {"jsonrpc", "2.0"}, {"id", 901}, {"method", "tools/call"},
+        {"params", {{"name", "lua_eval"}, {"arguments", {{"code", "return {[1.5] = 'half', [true] = 99}"}}}}}
+    });
+    EXPECT_TRUE(!lua_rpc["result"]["isError"].get<bool>());
+
+    Logger::instance().disable_mirror_file_sink();
+    Logger::instance().disable_file_sink();
+}
+
 } // namespace
 
 int main() {
@@ -834,6 +997,9 @@ int main() {
     test_il2cpp_thread_attach_guard();
     test_jailbreak_detection_false_positive_defaults();
     test_il2cpp_invalid_utf8_dump_safe();
+    test_auto_scan_and_freeze_modes();
+    test_stealth_path_boundary_and_shadow_name_false_positives();
+    test_persistent_debug_log_and_mcp_regressions();
 
     std::cout << "\n========================================\n"
               << "MemForge Tests Finished: " << g_passed << " passed, " << g_failed << " failed.\n"

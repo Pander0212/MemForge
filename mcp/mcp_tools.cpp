@@ -1,4 +1,5 @@
 #include "mcp/mcp_server.hpp"
+#include "core/common/debug_trace.hpp"
 #include "core/common/logger.hpp"
 
 #include <algorithm>
@@ -251,6 +252,42 @@ void McpServer::register_all_tools() {
     add_tool({"stealth_status", "Returns active stealth methods, hidden images/paths, shadow files, and tamper-check telemetry.",
               obj_schema(), false, [this](const nlohmann::json&) -> Result<nlohmann::json> {
                   return Result<nlohmann::json>::ok(rt_.stealth().status_json());
+              }});
+
+    add_tool({"debug_log", "Returns persistent debug/trace log status and recent log lines from disk and ring buffer.",
+              obj_schema({
+                  {"tail", {{"type", "integer"}, {"description", "Max lines to return (1..4096, default 200)"}}},
+                  {"enable_trace", {{"type", "boolean"}, {"description", "Optional toggle for verbose DebugTrace"}}}
+              }), false,
+              [](const nlohmann::json& args) -> Result<nlohmann::json> {
+                  if (args.contains("enable_trace") && args["enable_trace"].is_boolean()) {
+                      DebugTrace::instance().set_enabled(args["enable_trace"].get<bool>());
+                  }
+                  int64_t tail = 200;
+                  if (args.contains("tail")) {
+                      if (!args["tail"].is_number_integer()) {
+                          return Result<nlohmann::json>::err("INVALID_ARG", "Parameter 'tail' must be an integer",
+                                                             "Pass an integer between 1 and 4096");
+                      }
+                      tail = std::clamp<int64_t>(args["tail"].get<int64_t>(), 1, 4096);
+                  }
+                  auto entries = Logger::instance().get_entries(0, 4096);
+                  size_t start = entries.size() > static_cast<size_t>(tail)
+                                     ? (entries.size() - static_cast<size_t>(tail))
+                                     : 0;
+                  std::vector<std::string> lines;
+                  lines.reserve(entries.size() - start);
+                  for (size_t i = start; i < entries.size(); ++i) {
+                      lines.push_back(Logger::format_entry(entries[i]));
+                  }
+                  return Result<nlohmann::json>::ok({
+                      {"enabled", DebugTrace::instance().enabled()},
+                      {"file_ready", Logger::instance().file_sink_enabled()},
+                      {"file_path", Logger::instance().file_sink_path()},
+                      {"mirror_path", Logger::instance().mirror_file_sink_path()},
+                      {"file_bytes", Logger::instance().file_sink_bytes_written()},
+                      {"lines", std::move(lines)}
+                  });
               }});
 
     add_tool({"set_write_method", "Sets per-app memory write method: got (A), rtld (B), patch_detector (C), restore (D).",
@@ -839,9 +876,12 @@ void McpServer::register_all_tools() {
                       q.type = (digits.find('.') != std::string::npos) ? ValueType::Float32 : ValueType::Int32;
                       q.mode = scanner::ScanMode::Exact;
                       auto enc = scanner::MemoryScanner::encode_value(q.type, digits);
-                      if (enc && rt_.scanner().first_scan(q)) {
-                          for (const auto& h : rt_.scanner().get_results(0, 15)) {
-                              mem_hits.push_back(hex_address(h.address));
+                      if (enc) {
+                          q.value_bytes = std::move(enc.value());
+                          if (rt_.scanner().first_scan(q)) {
+                              for (const auto& h : rt_.scanner().get_results(0, 15)) {
+                                  mem_hits.push_back(hex_address(h.address));
+                              }
                           }
                       }
                   }

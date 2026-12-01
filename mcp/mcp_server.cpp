@@ -73,6 +73,18 @@ void set_recv_timeout(NativeSocket s, int timeout_ms) {
     tv.tv_sec = timeout_ms / 1000;
     tv.tv_usec = (timeout_ms % 1000) * 1000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+#endif
+}
+
+int send_no_sigpipe(NativeSocket s, const char* data, int len) {
+#ifdef MSG_NOSIGNAL
+    return static_cast<int>(::send(s, data, static_cast<size_t>(len), MSG_NOSIGNAL));
+#else
+    return static_cast<int>(::send(s, data, len, 0));
 #endif
 }
 
@@ -365,7 +377,7 @@ void McpServer::handle_client_socket(intptr_t raw_sock) {
     auto send_all = [&](const std::string& resp) {
         size_t sent = 0;
         while (sent < resp.size()) {
-            int r = static_cast<int>(::send(cs, resp.data() + sent, static_cast<int>(resp.size() - sent), 0));
+            int r = send_no_sigpipe(cs, resp.data() + sent, static_cast<int>(resp.size() - sent));
             if (r <= 0) break;
             sent += static_cast<size_t>(r);
         }
@@ -433,7 +445,7 @@ void McpServer::handle_client_socket(intptr_t raw_sock) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             if (!running_.load(std::memory_order_relaxed)) break;
-            int r = static_cast<int>(::send(cs, ping.data(), static_cast<int>(ping.size()), 0));
+            int r = send_no_sigpipe(cs, ping.data(), static_cast<int>(ping.size()));
             if (r <= 0) break;
         }
         close_native_socket(cs);

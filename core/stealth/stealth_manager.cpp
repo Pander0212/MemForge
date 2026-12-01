@@ -29,7 +29,33 @@ std::string normalize_path(std::string p) {
     for (char& c : p) {
         if (c == '\\') c = '/';
     }
+    if (p.rfind("/private/var/", 0) == 0) {
+        p.erase(0, 8); // normalize "/private/var/..." -> "/var/..." on iOS
+    } else if (p == "/private/var") {
+        p = "/var";
+    }
     return p;
+}
+
+// Matches exact path or directory prefix boundary (so "/bin/sh" blocks "/bin/sh"
+// and "/var/jb" blocks "/var/jb/usr/...", without false-matching ".../Data/bin/shaders").
+bool path_matches_rule(const std::string& norm_path, const std::string& rule_path) {
+    if (rule_path.empty()) return false;
+    std::string lp = to_lower(norm_path);
+    std::string lr = to_lower(normalize_path(rule_path));
+    while (lr.size() > 1 && lr.back() == '/') lr.pop_back();
+    if (lp == lr) return true;
+    if (lp.size() > lr.size() && lp.compare(0, lr.size(), lr) == 0 && lp[lr.size()] == '/') {
+        return true;
+    }
+    return false;
+}
+
+std::string scheme_of(const std::string& scheme_or_url) {
+    auto pos = scheme_or_url.find("://");
+    std::string s = (pos == std::string::npos) ? scheme_or_url : scheme_or_url.substr(0, pos);
+    if (!s.empty() && s.back() == ':') s.pop_back();
+    return s;
 }
 } // namespace
 
@@ -39,7 +65,8 @@ StealthManager& StealthManager::global_instance() {
 }
 
 StealthManager::StealthManager() {
-    // Default known tweak / injected library substrings to hide when HideDyldImages is active
+    // Default known tweak / injected library substrings to hide when HideDyldImages is active.
+    // Avoid overly generic words (e.g. bare "shadow") that could match legitimate game names.
     hidden_images_ = {
         "memforge",
         "libappcoresupport",
@@ -52,14 +79,11 @@ StealthManager::StealthManager() {
         "frida",
         "cycript",
         "cynject",
-        "shadow"
+        "shadow.dylib",
+        "libshadow"
     };
 
-    // Default tweak / instrumentation filesystem paths reported as ENOENT when HideTweakPaths is active.
-    // Covers the canonical jailbreak file-existence probes (Cydia/Sileo/Zebra, the shells, sshd, apt,
-    // MobileSubstrate, rootless /var/jb, cydia helper) so a clean device is never misreported as JB.
     hidden_paths_ = {
-        // Package managers / stores
         "/Applications/Cydia.app",
         "/Applications/Sileo.app",
         "/Applications/Zebra.app",
@@ -68,19 +92,16 @@ StealthManager::StealthManager() {
         "/usr/libexec/cydia",
         "/usr/bin/cydia",
         "/private/var/lib/cydia",
-        // Shells & remote access that only exist on a jailbroken device
         "/bin/bash",
         "/bin/sh",
         "/bin/su",
         "/usr/sbin/sshd",
         "/usr/bin/ssh",
         "/etc/ssh/sshd_config",
-        // apt / dpkg
         "/etc/apt",
         "/private/var/lib/apt",
         "/var/cache/apt",
         "/private/var/lib/dpkg",
-        // Substrate / hooking frameworks
         "/Library/MobileSubstrate",
         "/Library/MobileSubstrate/MobileSubstrate.dylib",
         "/Library/MobileSubstrate/DynamicLibraries",
@@ -89,25 +110,21 @@ StealthManager::StealthManager() {
         "/usr/lib/TweakInject",
         "/usr/lib/libhooker.dylib",
         "/usr/lib/libellekit.dylib",
-        // cycript / frida instrumentation
         "/usr/bin/cycript",
         "/usr/local/bin/cycript",
         "/usr/lib/libcycript.dylib",
         "/usr/sbin/frida-server",
-        // Rootless (Dopamine/palera1n) prefix & jailbreak markers
         "/var/jb",
         "/private/var/jb",
         "/.installed_unc0ver",
         "/private/var/mobile/Library/Cydia"
     };
 
-    // URL schemes a jailbreak check probes via -[UIApplication canOpenURL:].
     hidden_url_schemes_ = {
         "cydia", "sileo", "zbra", "zebra", "installer",
         "filza", "activator", "undecimus", "xina", "santander"
     };
 
-    // Environment variables a jailbreak check reads to spot injected libraries.
     masked_env_names_ = {
         "DYLD_INSERT_LIBRARIES",
         "DYLD_FRAMEWORK_PATH",
@@ -130,9 +147,6 @@ void StealthManager::record_event(const std::string& category, const std::string
     if (events_.size() > 512) {
         events_.erase(events_.begin(), events_.begin() + 128);
     }
-    Logger::instance().info("stealth", "[" + category + "] target=" + target +
-                                           " intercepted=" + (intercepted ? "true" : "false") +
-                                           " action=" + action);
 }
 
 Result<std::vector<std::string>> StealthManager::enable_methods(const std::vector<std::string>& methods) {
@@ -164,7 +178,6 @@ Result<std::vector<std::string>> StealthManager::enable_methods(const std::vecto
         }
     }
 
-    // If NeutralizeHashCheck was requested and a neutralizer is registered, execute it early
     if (parsed.count(static_cast<int>(StealthMethod::NeutralizeHashCheck))) {
         run_hash_check_neutralizer();
     }
@@ -228,12 +241,14 @@ void StealthManager::apply_config(const StealthConfig& cfg) {
 
 void StealthManager::hide_image(const std::string& name_or_substring) {
     if (name_or_substring.empty()) return;
-    std::lock_guard<std::mutex> lk(mutex_);
-    std::string lower = to_lower(name_or_substring);
-    for (const auto& existing : hidden_images_) {
-        if (to_lower(existing) == lower) return;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        std::string lower = to_lower(name_or_substring);
+        for (const auto& existing : hidden_images_) {
+            if (to_lower(existing) == lower) return;
+        }
+        hidden_images_.push_back(name_or_substring);
     }
-    hidden_images_.push_back(name_or_substring);
     Logger::instance().info("stealth", "Added hidden image filter: " + name_or_substring);
 }
 
@@ -254,53 +269,55 @@ bool StealthManager::should_hide_image(const std::string& image_path) const {
 }
 
 std::vector<DyldImageEntry> StealthManager::filter_dyld_images(const std::vector<DyldImageEntry>& raw_images) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    ++dyld_scans_;
-    bool filtering = active_methods_.count(static_cast<int>(StealthMethod::HideDyldImages)) > 0;
-
-    if (!filtering) {
-        record_event("dyld_scan", "all_images(" + std::to_string(raw_images.size()) + ")", false, "passthrough");
-        return raw_images;
-    }
-
+    if (Logger::in_logger_call()) return raw_images;
     std::vector<DyldImageEntry> visible;
-    visible.reserve(raw_images.size());
+    bool filtering = false;
     size_t hidden_count = 0;
-
-    for (const auto& img : raw_images) {
-        bool hide = false;
-        for (const auto& pat : hidden_images_) {
-            if (contains_ci(img.name, pat)) {
-                hide = true;
-                break;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ++dyld_scans_;
+        filtering = active_methods_.count(static_cast<int>(StealthMethod::HideDyldImages)) > 0;
+        if (filtering) {
+            visible.reserve(raw_images.size());
+            for (const auto& img : raw_images) {
+                bool hide = false;
+                for (const auto& pat : hidden_images_) {
+                    if (contains_ci(img.name, pat)) {
+                        hide = true;
+                        break;
+                    }
+                }
+                if (hide) ++hidden_count;
+                else visible.push_back(img);
             }
         }
-        if (hide) {
-            ++hidden_count;
-        } else {
-            visible.push_back(img);
-        }
+        record_event("dyld_scan", "all_images(" + std::to_string(raw_images.size()) + ")",
+                     filtering && hidden_count > 0,
+                     filtering ? ("filtered_out=" + std::to_string(hidden_count)) : "passthrough");
     }
-
-    record_event("dyld_scan", "all_images(" + std::to_string(raw_images.size()) + ")",
-                 hidden_count > 0,
-                 "filtered_out=" + std::to_string(hidden_count));
-    return visible;
+    Logger::instance().info("stealth.event",
+                            "[dyld_scan] target=all_images(" + std::to_string(raw_images.size()) + ")");
+    return filtering ? visible : raw_images;
 }
 
 bool StealthManager::should_mask_symbol_lookup(const std::string& symbol_or_image) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    ++dladdr_queries_;
-    bool active = active_methods_.count(static_cast<int>(StealthMethod::FilterDladdrDlsym)) > 0;
-    bool matches = false;
-    for (const auto& pat : hidden_images_) {
-        if (contains_ci(symbol_or_image, pat)) {
-            matches = true;
-            break;
+    if (Logger::in_logger_call()) return false;
+    bool mask = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ++dladdr_queries_;
+        bool active = active_methods_.count(static_cast<int>(StealthMethod::FilterDladdrDlsym)) > 0;
+        bool matches = false;
+        for (const auto& pat : hidden_images_) {
+            if (contains_ci(symbol_or_image, pat)) {
+                matches = true;
+                break;
+            }
         }
+        mask = active && matches;
+        record_event("dladdr_query", symbol_or_image, mask, mask ? "masked_null" : "passthrough");
     }
-    bool mask = active && matches;
-    record_event("dladdr_query", symbol_or_image, mask, mask ? "masked_null" : "passthrough");
+    Logger::instance().info("stealth.event", "[dladdr_query] target=" + symbol_or_image);
     return mask;
 }
 
@@ -321,38 +338,42 @@ Result<void> StealthManager::register_shadow_file_backup(const std::string& targ
 }
 
 std::optional<std::vector<uint8_t>> StealthManager::intercept_file_read(const std::string& path) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    ++binary_reads_;
+    if (Logger::in_logger_call()) return std::nullopt;
     std::string norm = normalize_path(path);
-    bool active = active_methods_.count(static_cast<int>(StealthMethod::ShadowFileRedirect)) > 0;
-    if (!active) {
-        record_event("binary_file_read", norm, false, "passthrough");
-        return std::nullopt;
-    }
-
-    auto it = shadow_files_.find(norm);
-    if (it == shadow_files_.end()) {
-        // Also allow matching by suffix / basename for bundle executable paths
-        for (const auto& kv : shadow_files_) {
-            if (norm.size() >= kv.first.size() &&
-                norm.compare(norm.size() - kv.first.size(), kv.first.size(), kv.first) == 0) {
-                it = shadow_files_.find(kv.first);
-                break;
+    std::optional<std::vector<uint8_t>> result;
+    std::string action = "passthrough";
+    bool intercepted = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ++binary_reads_;
+        bool active = active_methods_.count(static_cast<int>(StealthMethod::ShadowFileRedirect)) > 0;
+        if (active) {
+            auto it = shadow_files_.find(norm);
+            if (it == shadow_files_.end()) {
+                for (const auto& kv : shadow_files_) {
+                    if (norm.size() >= kv.first.size() &&
+                        norm.compare(norm.size() - kv.first.size(), kv.first.size(), kv.first) == 0) {
+                        it = shadow_files_.find(kv.first);
+                        break;
+                    }
+                }
+            }
+            if (it != shadow_files_.end()) {
+                intercepted = true;
+                action = "returned_shadow_original(" + std::to_string(it->second.size()) + "B)";
+                result = it->second;
+            } else {
+                action = "no_shadow_registered";
             }
         }
+        record_event("binary_file_read", norm, intercepted, action);
     }
-
-    if (it != shadow_files_.end()) {
-        record_event("binary_file_read", norm, true,
-                     "returned_shadow_original(" + std::to_string(it->second.size()) + "B)");
-        return it->second;
-    }
-
-    record_event("binary_file_read", norm, false, "no_shadow_registered");
-    return std::nullopt;
+    Logger::instance().info("stealth.event", "[binary_file_read] target=" + norm);
+    return result;
 }
 
 std::optional<Size> StealthManager::intercept_file_size(const std::string& path) {
+    if (Logger::in_logger_call()) return std::nullopt;
     std::lock_guard<std::mutex> lk(mutex_);
     if (active_methods_.count(static_cast<int>(StealthMethod::ShadowFileRedirect)) == 0) {
         return std::nullopt;
@@ -360,6 +381,12 @@ std::optional<Size> StealthManager::intercept_file_size(const std::string& path)
     std::string norm = normalize_path(path);
     auto it = shadow_files_.find(norm);
     if (it != shadow_files_.end()) return it->second.size();
+    for (const auto& kv : shadow_files_) {
+        if (norm.size() >= kv.first.size() &&
+            norm.compare(norm.size() - kv.first.size(), kv.first.size(), kv.first) == 0) {
+            return kv.second.size();
+        }
+    }
     return std::nullopt;
 }
 
@@ -380,9 +407,12 @@ Result<void> StealthManager::run_hash_check_neutralizer() {
     }
     auto r = fn();
     if (r) {
-        std::lock_guard<std::mutex> lk(mutex_);
-        hash_neutralized_ = true;
-        record_event("binary_file_read", "hash_check_function", true, "neutralized_weg_c");
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            hash_neutralized_ = true;
+            record_event("binary_file_read", "hash_check_function", true, "neutralized_weg_c");
+        }
+        Logger::instance().info("stealth.event", "[binary_file_read] hash_check_function neutralized");
     }
     return r;
 }
@@ -409,19 +439,24 @@ std::vector<std::string> StealthManager::hidden_paths() const {
 }
 
 bool StealthManager::intercept_path_exists(const std::string& path) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    ++tweak_path_checks_;
+    if (Logger::in_logger_call()) return false;
     std::string norm = normalize_path(path);
-    bool active = active_methods_.count(static_cast<int>(StealthMethod::HideTweakPaths)) > 0;
-    bool matches = false;
-    for (const auto& p : hidden_paths_) {
-        if (contains_ci(norm, p)) {
-            matches = true;
-            break;
+    bool hide = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ++tweak_path_checks_;
+        bool active = active_methods_.count(static_cast<int>(StealthMethod::HideTweakPaths)) > 0;
+        bool matches = false;
+        for (const auto& p : hidden_paths_) {
+            if (path_matches_rule(norm, p)) {
+                matches = true;
+                break;
+            }
         }
+        hide = active && matches;
+        record_event("tweak_path_stat", norm, hide, hide ? "returned_ENOENT" : "passthrough");
     }
-    bool hide = active && matches;
-    record_event("tweak_path_stat", norm, hide, hide ? "returned_ENOENT" : "passthrough");
+    Logger::instance().info("stealth.event", "[tweak_path_stat] target=" + norm);
     return hide;
 }
 
@@ -430,34 +465,34 @@ bool StealthManager::prefer_got_hooks() const {
 }
 
 void StealthManager::record_hook_prologue_check(const std::string& function_name, bool prologue_clean) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    ++hook_prologue_checks_;
-    bool got_mode = active_methods_.count(static_cast<int>(StealthMethod::PreferGotHooks)) > 0;
-    record_event("hook_prologue_check", function_name, got_mode && prologue_clean,
-                 prologue_clean ? "prologue_clean_got_intact" : "prologue_modified_detected");
+    bool intercepted = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ++hook_prologue_checks_;
+        bool got_mode = active_methods_.count(static_cast<int>(StealthMethod::PreferGotHooks)) > 0;
+        intercepted = got_mode && prologue_clean;
+        record_event("hook_prologue_check", function_name, intercepted,
+                     prologue_clean ? "prologue_clean_got_intact" : "prologue_modified_detected");
+    }
+    Logger::instance().info("stealth.event", "[hook_prologue_check] target=" + function_name);
 }
-
-namespace {
-std::string scheme_of(const std::string& scheme_or_url) {
-    auto pos = scheme_or_url.find("://");
-    std::string s = (pos == std::string::npos) ? scheme_or_url : scheme_or_url.substr(0, pos);
-    // Trim trailing ':' if caller passed "cydia:"
-    if (!s.empty() && s.back() == ':') s.pop_back();
-    return s;
-}
-} // namespace
 
 bool StealthManager::should_mask_url_scheme(const std::string& scheme_or_url) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    ++url_scheme_checks_;
+    if (Logger::in_logger_call()) return false;
     std::string scheme = to_lower(scheme_of(scheme_or_url));
-    bool active = active_methods_.count(static_cast<int>(StealthMethod::HideTweakPaths)) > 0;
-    bool matches = false;
-    for (const auto& s : hidden_url_schemes_) {
-        if (to_lower(s) == scheme) { matches = true; break; }
+    bool mask = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ++url_scheme_checks_;
+        bool active = active_methods_.count(static_cast<int>(StealthMethod::HideTweakPaths)) > 0;
+        bool matches = false;
+        for (const auto& s : hidden_url_schemes_) {
+            if (to_lower(s) == scheme) { matches = true; break; }
+        }
+        mask = active && matches;
+        record_event("url_scheme_query", scheme, mask, mask ? "reported_not_installed" : "passthrough");
     }
-    bool mask = active && matches;
-    record_event("url_scheme_query", scheme, mask, mask ? "reported_not_installed" : "passthrough");
+    Logger::instance().info("stealth.event", "[url_scheme_query] target=" + scheme);
     return mask;
 }
 
@@ -480,15 +515,20 @@ std::vector<std::string> StealthManager::hidden_url_schemes() const {
 }
 
 bool StealthManager::should_mask_env(const std::string& name) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    ++env_checks_;
-    bool active = active_methods_.count(static_cast<int>(StealthMethod::HideDyldImages)) > 0;
-    bool matches = false;
-    for (const auto& n : masked_env_names_) {
-        if (n == name) { matches = true; break; }
+    if (Logger::in_logger_call()) return false;
+    bool mask = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ++env_checks_;
+        bool active = active_methods_.count(static_cast<int>(StealthMethod::HideDyldImages)) > 0;
+        bool matches = false;
+        for (const auto& n : masked_env_names_) {
+            if (n == name) { matches = true; break; }
+        }
+        mask = active && matches;
+        record_event("env_query", name, mask, mask ? "reported_empty" : "passthrough");
     }
-    bool mask = active && matches;
-    record_event("env_query", name, mask, mask ? "reported_empty" : "passthrough");
+    Logger::instance().info("stealth.event", "[env_query] target=" + name);
     return mask;
 }
 
@@ -498,16 +538,13 @@ std::vector<std::string> StealthManager::masked_env_names() const {
 }
 
 std::vector<std::string> StealthManager::enable_early_anti_detection() {
+    std::vector<std::string> enabled;
     {
         std::lock_guard<std::mutex> lk(mutex_);
         active_methods_.insert(static_cast<int>(StealthMethod::HideDyldImages));
         active_methods_.insert(static_cast<int>(StealthMethod::FilterDladdrDlsym));
         active_methods_.insert(static_cast<int>(StealthMethod::HideTweakPaths));
         active_methods_.insert(static_cast<int>(StealthMethod::PreferGotHooks));
-    }
-    std::vector<std::string> enabled;
-    {
-        std::lock_guard<std::mutex> lk(mutex_);
         for (int v : active_methods_) {
             enabled.push_back(stealth_method_to_string(static_cast<StealthMethod>(v)));
         }

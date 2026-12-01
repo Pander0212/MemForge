@@ -30,19 +30,61 @@ NS_ASSUME_NONNULL_BEGIN
 - (double)speedMultiplier;
 - (void)setSpeedMultiplier:(double)multiplier;
 
-/// Scanner & Memory
-- (NSInteger)firstScanValue:(NSString *)value type:(NSString *)type mode:(NSString *)mode;
-- (NSInteger)nextScanValue:(NSString *)value type:(NSString *)type mode:(NSString *)mode;
-/// Auto-detect scan: tries int32, float, int64, double and returns the first type
-/// that produces hits. Result: @{@"count": NSNumber, @"type": NSString}.
-- (NSDictionary<NSString *, id> *)firstScanAuto:(NSString *)value;
-/// Current number of live scan results held by the C++ scanner (survives the
-/// SwiftUI menu being closed/reopened).
-- (NSInteger)scanResultCount;
-- (NSArray<NSDictionary<NSString *, NSString *> *> *)scanResultsOffset:(NSInteger)offset limit:(NSInteger)limit;
-- (BOOL)writeValue:(NSString *)value type:(NSString *)type atAddressHex:(NSString *)addrHex error:(NSError **)error;
-- (NSString *)readHexDumpAtAddressHex:(NSString *)addrHex length:(NSInteger)length;
-- (BOOL)undoLastWrite;
+/// Scanner & Memory (iGameGod / GameGuardian full workflow)
+- (NSInteger)firstScanValue:(NSString *)value type:(NSString *)type mode:(NSString *)mode
+    NS_SWIFT_NAME(firstScanValue(_:type:mode:));
+- (NSInteger)firstScanValue:(NSString *)value maxValue:(NSString *)maxValue type:(NSString *)type mode:(NSString *)mode
+    NS_SWIFT_NAME(firstScanValue(_:maxValue:type:mode:));
+- (NSInteger)nextScanValue:(NSString *)value type:(NSString *)type mode:(NSString *)mode
+    NS_SWIFT_NAME(nextScanValue(_:type:mode:));
+- (NSDictionary<NSString *, id> *)firstScanAuto:(NSString *)value
+    NS_SWIFT_NAME(firstScanAuto(_:));
+- (void)resetScan NS_SWIFT_NAME(resetScan());
+- (NSInteger)scanResultCount NS_SWIFT_NAME(scanResultCount());
+- (NSString *)activeScanType NS_SWIFT_NAME(activeScanType());
+/// Each dictionary contains: address, moduleOffset, type, scanValue, liveValue, hex, frozen (NSNumber BOOL),
+/// freezeMode, favorite (NSNumber BOOL), label.
+- (NSArray<NSDictionary<NSString *, id> *> *)scanResultsOffset:(NSInteger)offset limit:(NSInteger)limit
+    NS_SWIFT_NAME(scanResultsOffset(_:limit:));
+
+/// Single & Batch Value Editing
+- (BOOL)writeValue:(NSString *)value type:(NSString *)type atAddressHex:(NSString *)addrHex error:(NSError * _Nullable * _Nullable)error;
+- (NSInteger)batchWriteAddresses:(NSArray<NSString *> *)addressesHex value:(NSString *)value type:(NSString *)type
+    NS_SWIFT_NAME(batchWriteAddresses(_:value:type:));
+- (NSString *)readLiveValueAtAddressHex:(NSString *)addrHex type:(NSString *)type
+    NS_SWIFT_NAME(readLiveValue(atAddressHex:type:));
+- (NSString *)readHexDumpAtAddressHex:(NSString *)addrHex length:(NSInteger)length
+    NS_SWIFT_NAME(readHexDump(atAddressHex:length:));
+- (BOOL)undoLastWrite NS_SWIFT_NAME(undoLastWrite());
+
+/// Freeze Engine (=, >=, <=)
+- (BOOL)setFreezeAtAddressHex:(NSString *)addrHex
+                        value:(NSString *)value
+                         type:(NSString *)type
+                         mode:(NSString *)mode
+                        label:(NSString *)label
+                      enabled:(BOOL)enabled
+    NS_SWIFT_NAME(setFreeze(addressHex:value:type:mode:label:enabled:));
+- (BOOL)removeFreezeAtAddressHex:(NSString *)addrHex
+    NS_SWIFT_NAME(removeFreeze(addressHex:));
+- (void)unfreezeAll NS_SWIFT_NAME(unfreezeAll());
+- (BOOL)isAddressFrozen:(NSString *)addrHex
+    NS_SWIFT_NAME(isAddressFrozen(_:));
+- (NSInteger)activeFreezeCount NS_SWIFT_NAME(activeFreezeCount());
+
+/// Favorites / Saved Addresses (persisted per app in <Documents>/MemForge/favorites.json)
+- (BOOL)addFavoriteAddressHex:(NSString *)addrHex
+                        label:(NSString *)label
+                         type:(NSString *)type
+                        value:(NSString *)value
+                       freeze:(BOOL)freeze
+                   freezeMode:(NSString *)freezeMode
+    NS_SWIFT_NAME(addFavorite(addressHex:label:type:value:freeze:freezeMode:));
+- (BOOL)removeFavoriteAddressHex:(NSString *)addrHex
+    NS_SWIFT_NAME(removeFavorite(addressHex:));
+- (void)clearFavorites NS_SWIFT_NAME(clearFavorites());
+- (NSArray<NSDictionary<NSString *, id> *> *)listFavorites
+    NS_SWIFT_NAME(listFavorites());
 
 /// IL2CPP & Dump Browser
 - (BOOL)isIl2CppAvailable;
@@ -59,13 +101,26 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)stopLuaRun:(NSString *)runId;
 
 /// Declarative Mod-Menu & Patches
-- (NSString *)exportModMenuJSON;
-- (BOOL)importModMenuJSON:(NSString *)json;
-- (NSArray<NSDictionary<NSString *, id> *> *)listMenuEntries;
-- (BOOL)toggleMenuEntry:(NSString *)entryId enabled:(BOOL)enabled;
-- (NSArray<NSString *> *)recentLogs:(NSInteger)limit;
+- (NSString *)exportModMenuJSON NS_SWIFT_NAME(exportModMenuJSON());
+- (BOOL)importModMenuJSON:(NSString *)json NS_SWIFT_NAME(importModMenuJSON(_:));
+- (NSArray<NSDictionary<NSString *, id> *> *)listMenuEntries NS_SWIFT_NAME(listMenuEntries());
+- (BOOL)toggleMenuEntry:(NSString *)entryId enabled:(BOOL)enabled NS_SWIFT_NAME(toggleMenuEntry(_:enabled:));
+- (BOOL)setMenuSliderValue:(double)sliderValue forEntry:(NSString *)entryId NS_SWIFT_NAME(setMenuSliderValue(_:forEntry:));
+- (BOOL)triggerMenuButton:(NSString *)entryId NS_SWIFT_NAME(triggerMenuButton(_:));
 
-/// Screen Capture (PNG base64) & Toast
+/// Persistent Debug Log & Diagnostics
+- (NSArray<NSString *> *)recentLogs:(NSInteger)limit NS_SWIFT_NAME(recentLogs(_:));
+- (NSArray<NSString *> *)formattedLogs:(NSInteger)limit NS_SWIFT_NAME(formattedLogs(_:));
+- (NSString *)debugLogFilePath NS_SWIFT_NAME(debugLogFilePath());
+- (BOOL)isDebugLogFileReady NS_SWIFT_NAME(isDebugLogFileReady());
+- (NSInteger)debugLogBytesWritten NS_SWIFT_NAME(debugLogBytesWritten());
+- (BOOL)isDebugTraceEnabled NS_SWIFT_NAME(isDebugTraceEnabled());
+- (void)setDebugTraceEnabled:(BOOL)enabled NS_SWIFT_NAME(setDebugTraceEnabled(_:));
+- (NSString *)fullDebugLogText NS_SWIFT_NAME(fullDebugLogText());
+- (void)clearLogs NS_SWIFT_NAME(clearLogs());
+- (void)logUIEvent:(NSString *)event NS_SWIFT_NAME(logUIEvent(_:));
+
+/// Screen Capture (PNG base64)
 - (NSString *)captureScreenshotPNGBase64;
 
 @end

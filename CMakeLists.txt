@@ -19,6 +19,9 @@ if(MSVC)
 endif()
 
 include(FetchContent)
+if(POLICY CMP0169)
+    cmake_policy(SET CMP0169 OLD)
+endif()
 
 # 1. nlohmann/json (MIT)
 FetchContent_Declare(
@@ -83,6 +86,7 @@ endif()
 # ==================== Core Static Library (UI-free) ====================
 set(MEMFORGE_CORE_SOURCES
     core/common/logger.cpp
+    core/common/debug_trace.cpp
     core/mem/host_memory_backend.cpp
     core/mem/memory_manager.cpp
     core/stealth/stealth_manager.cpp
@@ -140,6 +144,7 @@ if(MEMFORGE_BUILD_IOS_DYLIB OR IOS)
         INSTALL_NAME_DIR "@executable_path/Frameworks"
         MACOSX_RPATH ON
         XCODE_ATTRIBUTE_ENABLE_BITCODE "NO"
+        XCODE_ATTRIBUTE_DEAD_CODE_STRIPPING "NO"
         XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "15.0"
         XCODE_ATTRIBUTE_SWIFT_VERSION "5.0"
         XCODE_ATTRIBUTE_CLANG_ENABLE_MODULES "YES"
