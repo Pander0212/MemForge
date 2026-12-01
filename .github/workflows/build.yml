@@ -2,9 +2,14 @@ name: MemForge Build & Test
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, 'claude/**' ]
   pull_request:
   workflow_dispatch:
+    inputs:
+      dylib_name:
+        description: 'Output dylib basename (e.g. MemForge or libAppCoreSupport for neutral stealth naming)'
+        required: false
+        default: 'MemForge'
 
 jobs:
   host-tests:
@@ -30,19 +35,28 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure --timeout 120
 
   ios-dylib:
-    name: Build Injectable MemForge.dylib (iOS arm64)
+    name: Build Injectable ${{ github.event.inputs.dylib_name || 'MemForge' }}.dylib (iOS arm64)
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      DYLIB_NAME: ${{ github.event.inputs.dylib_name || 'MemForge' }}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Build MemForge.dylib (arm64)
-        run: bash scripts/build_ios.sh Release
+      - name: Build ${{ env.DYLIB_NAME }}.dylib (arm64)
+        run: bash scripts/build_ios.sh Release "${DYLIB_NAME}"
 
-      - name: Upload MemForge.dylib Artifact
+      - name: Show linkage & arch
+        run: |
+          file "dist/${DYLIB_NAME}.dylib"
+          otool -L "dist/${DYLIB_NAME}.dylib" || true
+          otool -l "dist/${DYLIB_NAME}.dylib" | grep -A4 LC_ID_DYLIB || true
+
+      - name: Upload ${{ env.DYLIB_NAME }}.dylib Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MemForge-iOS-arm64-dylib
-          path: dist/MemForge.dylib
+          name: ${{ env.DYLIB_NAME }}-iOS-arm64-dylib
+          path: dist/${{ env.DYLIB_NAME }}.dylib
+          if-no-files-found: error
