@@ -9,8 +9,12 @@ import UIKit
 final class MemForgeOverlayState: ObservableObject {
     static let shared = MemForgeOverlayState()
     @Published var panelOpen = false
-    /// Button centre in window coordinates; stays in sync while being dragged.
+    /// Button centre in the SwiftUI layout space; stays in sync while dragged.
     @Published var buttonCenter = CGPoint(x: 44, y: 160)
+    /// The button's REAL on-screen frame in window/global coordinates, reported
+    /// by the SwiftUI layer via GeometryReader. hitTest matches against this so
+    /// it stays correct regardless of safe-area insets (Dynamic Island etc.).
+    var buttonFrame: CGRect = .zero
     let buttonDiameter: CGFloat = 52
 }
 
@@ -29,13 +33,15 @@ final class MemForgePassthroughWindow: UIWindow {
         // passes through to the game underneath.
         //
         // NOTE: a SwiftUI UIHostingView returns ITSELF as the hit view for its
-        // own controls, so the previous `hit == rootViewController.view ? nil`
-        // check swallowed the button tap as well and the menu never opened.
-        // We therefore gate on the button's actual frame instead.
+        // own controls, so the old `hit == rootViewController.view ? nil` check
+        // swallowed the button tap too and the menu never opened. We gate on the
+        // button's REAL global frame (reported by GeometryReader) rather than on
+        // the SwiftUI layout point, which is offset by the safe-area inset.
         let d = state.buttonDiameter
-        let touchRect = CGRect(x: state.buttonCenter.x - d / 2 - 10,
-                               y: state.buttonCenter.y - d / 2 - 10,
-                               width: d + 20, height: d + 20)
+        let base = state.buttonFrame == .zero
+            ? CGRect(x: state.buttonCenter.x - d / 2, y: state.buttonCenter.y - d / 2, width: d, height: d)
+            : state.buttonFrame
+        let touchRect = base.insetBy(dx: -12, dy: -12) // a little slop for easy tapping
         if touchRect.contains(point) {
             return super.hitTest(point, with: event)
         }
@@ -56,13 +62,17 @@ public func MemForgeInstallOverlayWindow() {
         else { return }
 
         let win = MemForgePassthroughWindow(windowScene: scene)
+        win.frame = scene.screen.bounds
         win.windowLevel = .alert + 100
         win.backgroundColor = .clear
+        win.isUserInteractionEnabled = true
         let host = UIHostingController(rootView: MemForgeOverlayRootView())
         host.view.backgroundColor = .clear
         win.rootViewController = host
         win.isHidden = false
         gOverlayWindow = win
+        NSLog("[MemForge] Overlay window installed frame=%@ level=%.0f",
+              NSCoder.string(for: win.frame), win.windowLevel.rawValue)
     }
 }
 
@@ -85,7 +95,10 @@ struct MemForgeOverlayRootView: View {
             }
 
             // Floating draggable trigger button
-            Button(action: { withAnimation(.spring()) { state.panelOpen.toggle() } }) {
+            Button(action: {
+                NSLog("[MemForge] floating button tapped; panelOpen -> %@", state.panelOpen ? "false" : "true")
+                withAnimation(.spring()) { state.panelOpen.toggle() }
+            }) {
                 ZStack {
                     Circle()
                         .fill(LinearGradient(colors: [.blue, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
@@ -96,6 +109,17 @@ struct MemForgeOverlayRootView: View {
                         .foregroundColor(.white)
                 }
             }
+            // Report the button's real on-screen frame (global/window space) so
+            // the window's hitTest zone lines up exactly with what is drawn.
+            // Must be applied BEFORE .position so it measures the 52pt button,
+            // not the full-screen parent that .position expands to.
+            .background(
+                GeometryReader { geo -> Color in
+                    let f = geo.frame(in: .global)
+                    DispatchQueue.main.async { state.buttonFrame = f }
+                    return Color.clear
+                }
+            )
             .position(state.buttonCenter)
             // simultaneousGesture + a non-zero minimumDistance keeps a plain tap
             // flowing to the Button (toggles the menu) while still allowing drag.
