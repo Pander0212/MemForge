@@ -1,15 +1,18 @@
 #ifdef __APPLE__
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include "core/common/logger.hpp"
@@ -44,6 +47,8 @@ int (*orig_lstat)(const char*, struct stat*) = nullptr;
 int (*orig_access)(const char*, int) = nullptr;
 FILE* (*orig_fopen)(const char*, const char*) = nullptr;
 void* (*orig_mmap)(void*, size_t, int, int, int, off_t) = nullptr;
+char* (*orig_getenv)(const char*) = nullptr;
+pid_t (*orig_fork)(void) = nullptr;
 
 // Track open file descriptors that map to a Weg-B shadow original file copy
 struct ShadowFdState {
@@ -251,6 +256,24 @@ void* mf_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
     return orig_mmap ? orig_mmap(addr, len, prot, flags, fd, off) : MAP_FAILED;
 }
 
+// getenv hook: hide DYLD_INSERT_LIBRARIES & friends that reveal injection.
+char* mf_getenv(const char* name) {
+    if (name && StealthManager::global_instance().should_mask_env(name)) {
+        return nullptr; // Report the variable as unset, exactly as on a clean device.
+    }
+    return orig_getenv ? orig_getenv(name) : nullptr;
+}
+
+// fork hook: on a non-jailbroken (sandboxed) device fork() is denied; jailbreak
+// checks call it expecting failure. Mimic the clean-device result while active.
+pid_t mf_fork(void) {
+    if (StealthManager::global_instance().is_any_enabled()) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return orig_fork ? orig_fork() : -1;
+}
+
 // Objective-C NSFileManager fileExistsAtPath: swizzle
 static BOOL (*orig_fileExistsAtPath)(id, SEL, NSString*) = nullptr;
 
@@ -261,10 +284,32 @@ static BOOL mf_fileExistsAtPath(id self, SEL _cmd, NSString* path) {
     return orig_fileExistsAtPath ? orig_fileExistsAtPath(self, _cmd, path) : NO;
 }
 
+// -[UIApplication canOpenURL:] swizzle: report cydia:// sileo:// zbra:// filza://
+// etc. as not installed, matching a clean device.
+static BOOL (*orig_canOpenURL)(id, SEL, NSURL*) = nullptr;
+
+static BOOL mf_canOpenURL(id self, SEL _cmd, NSURL* url) {
+    if (url) {
+        NSString* scheme = url.scheme;
+        if (scheme && StealthManager::global_instance().should_mask_url_scheme(scheme.UTF8String)) {
+            return NO;
+        }
+    }
+    return orig_canOpenURL ? orig_canOpenURL(self, _cmd, url) : NO;
+}
+
 void install_early_stealth_hooks() {
     static std::once_flag s_once;
     std::call_once(s_once, []() {
         auto& mgr = StealthManager::global_instance();
+
+        // BUG 2 FIX: activate the anti-detection methods NOW, inside the earliest
+        // constructor, BEFORE the host game runs its jailbreak startup check.
+        // Previously the hooks below were installed but every method was inert
+        // (passthrough), so the injected dylib stayed visible in the dyld image
+        // list and the game's JB check flagged a clean device. Activating here
+        // makes image / symbol / path / scheme / env hiding live at load time.
+        mgr.enable_early_anti_detection();
 
         // Automatically register an original-binary shadow backup if inject_and_sign.sh --backup-orig stored one
         NSString* exec_path = [[NSBundle mainBundle] executablePath];
@@ -291,7 +336,9 @@ void install_early_stealth_hooks() {
             {"lstat",                   (void*)mf_lstat,                  (void**)&orig_lstat},
             {"access",                  (void*)mf_access,                 (void**)&orig_access},
             {"fopen",                   (void*)mf_fopen,                  (void**)&orig_fopen},
-            {"mmap",                    (void*)mf_mmap,                   (void**)&orig_mmap}
+            {"mmap",                    (void*)mf_mmap,                   (void**)&orig_mmap},
+            {"getenv",                  (void*)mf_getenv,                 (void**)&orig_getenv},
+            {"fork",                    (void*)mf_fork,                   (void**)&orig_fork}
         };
         rebind_symbols(rebs, sizeof(rebs) / sizeof(rebs[0]));
 #endif
@@ -302,7 +349,13 @@ void install_early_stealth_hooks() {
                 method_setImplementation(m, reinterpret_cast<IMP>(mf_fileExistsAtPath)));
         }
 
-        Logger::instance().info("stealth", "Early constructor(101) GOT & NSFileManager stealth hooks installed");
+        Method cu = class_getInstanceMethod([UIApplication class], @selector(canOpenURL:));
+        if (cu) {
+            orig_canOpenURL = reinterpret_cast<BOOL (*)(id, SEL, NSURL*)>(
+                method_setImplementation(cu, reinterpret_cast<IMP>(mf_canOpenURL)));
+        }
+
+        Logger::instance().info("stealth", "Early constructor(101) GOT & NSFileManager/UIApplication stealth hooks installed");
     });
 }
 

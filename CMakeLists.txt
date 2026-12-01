@@ -89,6 +89,7 @@ set(MEMFORGE_CORE_SOURCES
     core/hook/hook_manager.cpp
     core/disasm/disasm_engine.cpp
     core/il2cpp/il2cpp_manager.cpp
+    core/il2cpp/il2cpp_thread_scope.cpp
     scanner/memory_scanner.cpp
     patcher/patch_manager.cpp
     offsets/offset_manager.cpp

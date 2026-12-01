@@ -79,6 +79,8 @@ struct TamperTelemetrySummary {
     uint64_t binary_file_reads = 0;
     uint64_t tweak_path_checks = 0;
     uint64_t hook_prologue_checks = 0;
+    uint64_t url_scheme_queries = 0;
+    uint64_t env_queries = 0;
     std::vector<ObservedTamperCheck> recent_events;
 };
 
@@ -133,6 +135,27 @@ public:
     bool prefer_got_hooks() const;
     void record_hook_prologue_check(const std::string& function_name, bool prologue_clean);
 
+    // (5) URL-scheme probes (canOpenURL: cydia:// sileo:// zbra:// filza:// ...)
+    /// Accepts a bare scheme ("cydia") or a full URL ("cydia://package/x").
+    /// Returns true (report scheme as NOT installed) when HideTweakPaths is
+    /// active and the scheme matches a known jailbreak/manager scheme.
+    bool should_mask_url_scheme(const std::string& scheme_or_url);
+    void add_fake_url_schemes(const std::vector<std::string>& schemes);
+    std::vector<std::string> hidden_url_schemes() const;
+
+    // (6) Environment-variable probes (getenv("DYLD_INSERT_LIBRARIES") ...)
+    /// Returns true (report the variable as unset/empty) when HideDyldImages is
+    /// active and the variable is one jailbreak checks inspect to spot injection.
+    bool should_mask_env(const std::string& name);
+    std::vector<std::string> masked_env_names() const;
+
+    /// Activates the anti-detection methods required to hide the injected tool
+    /// from a host app's jailbreak check. Intended to run from the earliest iOS
+    /// constructor, BEFORE the app executes its own startup check, so image /
+    /// symbol / path / scheme / env hiding is already live at that point.
+    /// Returns the list of now-active method names.
+    std::vector<std::string> enable_early_anti_detection();
+
     // Telemetry & Status (for detect_tamper_checks and stealth_status)
     TamperTelemetrySummary telemetry_summary(size_t max_recent = 100) const;
     nlohmann::json status_json() const;
@@ -153,6 +176,8 @@ private:
     std::unordered_set<int> active_methods_;
     std::vector<std::string> hidden_images_;
     std::vector<std::string> hidden_paths_;
+    std::vector<std::string> hidden_url_schemes_;
+    std::vector<std::string> masked_env_names_;
     std::string neutral_dylib_name_ = "libAppCoreSupport.dylib";
     std::string injection_mode_ = "framework";
 
@@ -168,6 +193,8 @@ private:
     uint64_t binary_reads_ = 0;
     uint64_t tweak_path_checks_ = 0;
     uint64_t hook_prologue_checks_ = 0;
+    uint64_t url_scheme_checks_ = 0;
+    uint64_t env_checks_ = 0;
     std::vector<ObservedTamperCheck> events_;
 };
 

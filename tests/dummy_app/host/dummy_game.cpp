@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace memforge::dummy {
@@ -11,7 +13,47 @@ std::string to_lower_copy(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
+
+// --- IL2CPP-like runtime simulator (per-thread attach state) ---
+thread_local bool tls_il2cpp_attached = false;
+void* const kFakeDomain = reinterpret_cast<void*>(0xD0A1A1A1);
+void* const kFakeThread = reinterpret_cast<void*>(0x7EAD7EAD);
+
+void* fake_domain_get() { return kFakeDomain; }
+void* fake_thread_current() { return tls_il2cpp_attached ? kFakeThread : nullptr; }
+void* fake_thread_attach(void* domain) {
+    if (domain != kFakeDomain) return nullptr;
+    tls_il2cpp_attached = true;
+    return kFakeThread;
+}
+void fake_thread_detach(void* /*thread*/) { tls_il2cpp_attached = false; }
+void fake_class_init(void* /*klass*/) { /* no-op: class now "initialized" */ }
 } // namespace
+
+il2cpp::Il2CppRuntimeHooks FakeIl2CppRuntime::install() {
+    il2cpp::Il2CppRuntimeHooks h;
+    h.domain_get     = &fake_domain_get;
+    h.thread_current = &fake_thread_current;
+    h.thread_attach  = &fake_thread_attach;
+    h.thread_detach  = &fake_thread_detach;
+    h.class_init     = &fake_class_init;
+    return il2cpp::set_runtime_hooks(h);
+}
+
+void FakeIl2CppRuntime::uninstall(const il2cpp::Il2CppRuntimeHooks& prev) {
+    il2cpp::set_runtime_hooks(prev);
+}
+
+bool FakeIl2CppRuntime::current_thread_attached() { return tls_il2cpp_attached; }
+
+int FakeIl2CppRuntime::fetch_fields_or_abort() {
+    if (!tls_il2cpp_attached) {
+        // Faithful to il2cpp: a metadata call from an unregistered thread aborts.
+        std::fprintf(stderr, "[FakeIl2Cpp] FetchFields on non-attached thread -> abort()\n");
+        std::abort();
+    }
+    return 4; // simulated field count
+}
 
 StartupTamperReport FakeTamperDetector::run_startup_checks(
     const std::vector<stealth::DyldImageEntry>& loaded_images,

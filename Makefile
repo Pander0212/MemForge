@@ -23,6 +23,7 @@ $(DYLIB_NAME)_FILES = \
     core/hook/titanox_adapter.mm \
     core/disasm/disasm_engine.cpp \
     core/il2cpp/il2cpp_manager.cpp \
+    core/il2cpp/il2cpp_thread_scope.cpp \
     core/il2cpp/ios_il2cpp_bridge.mm \
     scanner/memory_scanner.cpp \
     patcher/patch_manager.cpp \

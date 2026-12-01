@@ -192,6 +192,8 @@ void McpServer::register_all_tools() {
                           {"binary_file_reads", tel.binary_file_reads},
                           {"tweak_path_checks", tel.tweak_path_checks},
                           {"hook_prologue_checks", tel.hook_prologue_checks},
+                          {"url_scheme_queries", tel.url_scheme_queries},
+                          {"env_queries", tel.env_queries},
                           {"recent_events", std::move(events)}
                       }}
                   });

@@ -2,6 +2,7 @@
 
 #import <Foundation/Foundation.h>
 #include "core/il2cpp/il2cpp_manager.hpp"
+#include "core/il2cpp/il2cpp_thread_scope.hpp"
 #include "core/common/logger.hpp"
 
 #include <thread>
@@ -53,6 +54,20 @@ void start_ios_il2cpp_background_init(Il2CppManager& mgr, const MemForgeConfig& 
             }
             mgr.initialize_once();
 
+            // BUG 1 FIX: this std::thread is NOT the il2cpp main thread. Every
+            // il2cpp API below (GetAssemblies, FetchClasses, FetchFields,
+            // FetchMethods, ClassFromType ...) reads GC/metadata state that the
+            // runtime only exposes to threads registered with the domain; a call
+            // from an unregistered thread makes il2cpp abort() -> SIGABRT.
+            // Register this worker thread for the whole enumeration via RAII, so
+            // no early-return path can skip the matching detach.
+            Il2CppThreadScope il2cpp_scope;
+            if (!il2cpp_scope.valid() || !il2cpp_scope.attached()) {
+                Logger::instance().warn("il2cpp",
+                    "Could not attach worker thread to il2cpp domain; skipping metadata sync to avoid abort()");
+                return;
+            }
+
             // Enumerate live Unity assemblies, classes, fields & methods into Il2CppManager
             size_t asm_count = 0;
             Unity::il2cppAssembly** assemblies = IL2CPP::Domain::GetAssemblies(&asm_count);
@@ -76,6 +91,12 @@ void start_ios_il2cpp_background_init(Il2CppManager& mgr, const MemForgeConfig& 
                             std::string pns = c->m_pParentClass->m_pNamespace ? c->m_pParentClass->m_pNamespace : "";
                             desc.base_class = pns.empty() ? c->m_pParentClass->m_pName : (pns + "." + c->m_pParentClass->m_pName);
                         }
+
+                        // BUG 1 FIX: force the class's static constructor / vtable
+                        // init to run before touching its fields. FetchFields on an
+                        // uninitialized il2cpp class dereferences not-yet-populated
+                        // metadata and aborts the runtime.
+                        il2cpp_scope.ensure_class_init(c);
 
                         std::vector<Unity::il2cppFieldInfo*> raw_fields;
                         IL2CPP::Class::FetchFields(c, &raw_fields);

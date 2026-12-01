@@ -9,8 +9,30 @@
 #include <vector>
 
 #include "core/stealth/stealth_manager.hpp"
+#include "core/il2cpp/il2cpp_thread_scope.hpp"
 
 namespace memforge::dummy {
+
+/// Minimal IL2CPP-like runtime that reproduces the real il2cpp contract used by
+/// games such as Idle Miner Tycoon: a metadata/GC call (FetchFields, field
+/// scan, ...) from a thread that was never registered with the il2cpp domain
+/// calls abort() -> SIGABRT. Lets us exercise the "IL2CPP-artiger Pfad" and the
+/// Il2CppThreadScope RAII guard on the host without a real device.
+class FakeIl2CppRuntime {
+public:
+    /// Installs this runtime as the active il2cpp hook table used by
+    /// Il2CppThreadScope. Returns the previous table (restore via uninstall()).
+    static il2cpp::Il2CppRuntimeHooks install();
+    static void uninstall(const il2cpp::Il2CppRuntimeHooks& prev);
+
+    /// A worker-thread field fetch. Aborts (SIGABRT) when the calling thread is
+    /// not attached to the domain, exactly like IL2CPP::Class::FetchFields.
+    /// Returns a simulated field count on success.
+    static int fetch_fields_or_abort();
+
+    /// True if the *calling* thread is currently attached to the fake domain.
+    static bool current_thread_attached();
+};
 
 /// Virtual C++ class used to test VMT hooking and invokers.
 class DummyWeapon {

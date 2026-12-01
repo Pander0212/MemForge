@@ -55,18 +55,66 @@ StealthManager::StealthManager() {
         "shadow"
     };
 
-    // Default tweak / instrumentation filesystem paths reported as ENOENT when HideTweakPaths is active
+    // Default tweak / instrumentation filesystem paths reported as ENOENT when HideTweakPaths is active.
+    // Covers the canonical jailbreak file-existence probes (Cydia/Sileo/Zebra, the shells, sshd, apt,
+    // MobileSubstrate, rootless /var/jb, cydia helper) so a clean device is never misreported as JB.
     hidden_paths_ = {
-        "/Library/MobileSubstrate",
-        "/usr/lib/libsubstrate.dylib",
-        "/usr/lib/TweakInject",
-        "/var/jb",
-        "/Applications/iGameGod.app",
+        // Package managers / stores
         "/Applications/Cydia.app",
         "/Applications/Sileo.app",
         "/Applications/Zebra.app",
+        "/Applications/Installer.app",
+        "/Applications/iGameGod.app",
+        "/usr/libexec/cydia",
+        "/usr/bin/cydia",
+        "/private/var/lib/cydia",
+        // Shells & remote access that only exist on a jailbroken device
+        "/bin/bash",
+        "/bin/sh",
+        "/bin/su",
+        "/usr/sbin/sshd",
+        "/usr/bin/ssh",
+        "/etc/ssh/sshd_config",
+        // apt / dpkg
+        "/etc/apt",
+        "/private/var/lib/apt",
+        "/var/cache/apt",
+        "/private/var/lib/dpkg",
+        // Substrate / hooking frameworks
+        "/Library/MobileSubstrate",
+        "/Library/MobileSubstrate/MobileSubstrate.dylib",
+        "/Library/MobileSubstrate/DynamicLibraries",
+        "/usr/lib/libsubstrate.dylib",
+        "/usr/lib/substrate",
+        "/usr/lib/TweakInject",
+        "/usr/lib/libhooker.dylib",
+        "/usr/lib/libellekit.dylib",
+        // cycript / frida instrumentation
+        "/usr/bin/cycript",
+        "/usr/local/bin/cycript",
+        "/usr/lib/libcycript.dylib",
         "/usr/sbin/frida-server",
-        "/etc/apt"
+        // Rootless (Dopamine/palera1n) prefix & jailbreak markers
+        "/var/jb",
+        "/private/var/jb",
+        "/.installed_unc0ver",
+        "/private/var/mobile/Library/Cydia"
+    };
+
+    // URL schemes a jailbreak check probes via -[UIApplication canOpenURL:].
+    hidden_url_schemes_ = {
+        "cydia", "sileo", "zbra", "zebra", "installer",
+        "filza", "activator", "undecimus", "xina", "santander"
+    };
+
+    // Environment variables a jailbreak check reads to spot injected libraries.
+    masked_env_names_ = {
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_FRAMEWORK_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "_MSSafeMode",
+        "_SubstrateDisable"
     };
 }
 
@@ -389,6 +437,87 @@ void StealthManager::record_hook_prologue_check(const std::string& function_name
                  prologue_clean ? "prologue_clean_got_intact" : "prologue_modified_detected");
 }
 
+namespace {
+std::string scheme_of(const std::string& scheme_or_url) {
+    auto pos = scheme_or_url.find("://");
+    std::string s = (pos == std::string::npos) ? scheme_or_url : scheme_or_url.substr(0, pos);
+    // Trim trailing ':' if caller passed "cydia:"
+    if (!s.empty() && s.back() == ':') s.pop_back();
+    return s;
+}
+} // namespace
+
+bool StealthManager::should_mask_url_scheme(const std::string& scheme_or_url) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++url_scheme_checks_;
+    std::string scheme = to_lower(scheme_of(scheme_or_url));
+    bool active = active_methods_.count(static_cast<int>(StealthMethod::HideTweakPaths)) > 0;
+    bool matches = false;
+    for (const auto& s : hidden_url_schemes_) {
+        if (to_lower(s) == scheme) { matches = true; break; }
+    }
+    bool mask = active && matches;
+    record_event("url_scheme_query", scheme, mask, mask ? "reported_not_installed" : "passthrough");
+    return mask;
+}
+
+void StealthManager::add_fake_url_schemes(const std::vector<std::string>& schemes) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    for (const auto& s : schemes) {
+        std::string scheme = scheme_of(s);
+        if (scheme.empty()) continue;
+        bool exists = false;
+        for (const auto& cur : hidden_url_schemes_) {
+            if (to_lower(cur) == to_lower(scheme)) { exists = true; break; }
+        }
+        if (!exists) hidden_url_schemes_.push_back(scheme);
+    }
+}
+
+std::vector<std::string> StealthManager::hidden_url_schemes() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return hidden_url_schemes_;
+}
+
+bool StealthManager::should_mask_env(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++env_checks_;
+    bool active = active_methods_.count(static_cast<int>(StealthMethod::HideDyldImages)) > 0;
+    bool matches = false;
+    for (const auto& n : masked_env_names_) {
+        if (n == name) { matches = true; break; }
+    }
+    bool mask = active && matches;
+    record_event("env_query", name, mask, mask ? "reported_empty" : "passthrough");
+    return mask;
+}
+
+std::vector<std::string> StealthManager::masked_env_names() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return masked_env_names_;
+}
+
+std::vector<std::string> StealthManager::enable_early_anti_detection() {
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        active_methods_.insert(static_cast<int>(StealthMethod::HideDyldImages));
+        active_methods_.insert(static_cast<int>(StealthMethod::FilterDladdrDlsym));
+        active_methods_.insert(static_cast<int>(StealthMethod::HideTweakPaths));
+        active_methods_.insert(static_cast<int>(StealthMethod::PreferGotHooks));
+    }
+    std::vector<std::string> enabled;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        for (int v : active_methods_) {
+            enabled.push_back(stealth_method_to_string(static_cast<StealthMethod>(v)));
+        }
+    }
+    std::sort(enabled.begin(), enabled.end());
+    Logger::instance().info("stealth",
+        "Early anti-jailbreak-detection stealth activated (" + std::to_string(enabled.size()) + " methods)");
+    return enabled;
+}
+
 TamperTelemetrySummary StealthManager::telemetry_summary(size_t max_recent) const {
     std::lock_guard<std::mutex> lk(mutex_);
     TamperTelemetrySummary sum;
@@ -397,6 +526,8 @@ TamperTelemetrySummary StealthManager::telemetry_summary(size_t max_recent) cons
     sum.binary_file_reads = binary_reads_;
     sum.tweak_path_checks = tweak_path_checks_;
     sum.hook_prologue_checks = hook_prologue_checks_;
+    sum.url_scheme_queries = url_scheme_checks_;
+    sum.env_queries = env_checks_;
     if (events_.size() <= max_recent) {
         sum.recent_events = events_;
     } else {
@@ -426,6 +557,8 @@ nlohmann::json StealthManager::status_json() const {
         {"hidden_paths", cfg.hidden_paths},
         {"neutral_dylib_name", cfg.neutral_dylib_name},
         {"injection_mode", cfg.injection_mode},
+        {"hidden_url_schemes", hidden_url_schemes_},
+        {"masked_env_names", masked_env_names_},
         {"shadow_files_registered", shadow_files_.size()},
         {"hash_check_neutralized", hash_neutralized_},
         {"telemetry", {
@@ -434,6 +567,8 @@ nlohmann::json StealthManager::status_json() const {
             {"binary_file_reads", tel.binary_file_reads},
             {"tweak_path_checks", tel.tweak_path_checks},
             {"hook_prologue_checks", tel.hook_prologue_checks},
+            {"url_scheme_queries", tel.url_scheme_queries},
+            {"env_queries", tel.env_queries},
             {"recent_events", std::move(recent)}
         }}
     };
@@ -446,6 +581,8 @@ void StealthManager::reset_telemetry() {
     binary_reads_ = 0;
     tweak_path_checks_ = 0;
     hook_prologue_checks_ = 0;
+    url_scheme_checks_ = 0;
+    env_checks_ = 0;
     events_.clear();
 }
 

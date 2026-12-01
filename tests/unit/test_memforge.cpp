@@ -1,5 +1,6 @@
 #include "core/mem/host_memory_backend.hpp"
 #include "core/memforge_runtime.hpp"
+#include "core/il2cpp/il2cpp_thread_scope.hpp"
 #include "mcp/mcp_server.hpp"
 #include "tests/dummy_app/host/dummy_game.hpp"
 
@@ -26,6 +27,8 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <csignal>
 #include <unistd.h>
 #endif
 
@@ -687,6 +690,108 @@ void test_stealth_anti_tamper_layer() {
     EXPECT_TRUE(f.rt->stealth().is_method_active(stealth::StealthMethod::HideTweakPaths));
 }
 
+// BUG 1 regression: an il2cpp call from a non-attached worker thread aborts
+// (SIGABRT). The Il2CppThreadScope RAII guard must register the thread first so
+// the call succeeds, then detach cleanly at scope exit.
+void test_il2cpp_thread_attach_guard() {
+    std::cout << "-- Running test_il2cpp_thread_attach_guard...\n";
+
+    auto prev = dummy::FakeIl2CppRuntime::install();
+
+#ifndef _WIN32
+    // 1. REPRODUCE: unguarded il2cpp call on a fresh std::thread -> SIGABRT.
+    //    Run in a forked child so the abort doesn't take down the test process.
+    pid_t pid = fork();
+    if (pid == 0) {
+        std::thread([] {
+            // No Il2CppThreadScope here: this is the original crashing path.
+            dummy::FakeIl2CppRuntime::fetch_fields_or_abort();
+        }).join();
+        _exit(0); // unreachable if it aborts as expected
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+#endif
+
+    // 2. THE FIX: same work on a background thread, wrapped in Il2CppThreadScope.
+    std::atomic<int> fields{-1};
+    std::atomic<bool> attached_inside{false};
+    std::thread([&] {
+        il2cpp::Il2CppThreadScope scope;                       // attach on construct
+        attached_inside = scope.attached() &&
+                          dummy::FakeIl2CppRuntime::current_thread_attached();
+        scope.ensure_class_init(reinterpret_cast<void*>(0x1234)); // il2cpp_class_init
+        fields = dummy::FakeIl2CppRuntime::fetch_fields_or_abort();
+    }).join();                                                 // detach on destruct
+    EXPECT_TRUE(attached_inside.load());
+    EXPECT_EQ(fields.load(), 4);
+
+    // 3. NO LEAK: the guard detached at scope exit, so a brand-new thread starts
+    //    unattached (the scope did not leave global attach state behind).
+    std::atomic<bool> fresh_unattached{false};
+    std::thread([&] {
+        fresh_unattached = !dummy::FakeIl2CppRuntime::current_thread_attached();
+    }).join();
+    EXPECT_TRUE(fresh_unattached.load());
+
+    dummy::FakeIl2CppRuntime::uninstall(prev);
+}
+
+// BUG 2 regression: on a clean (non-jailbroken) device with ONLY MemForge
+// injected, the game's JB startup check must pass once early anti-detection is
+// active — using default config alone, no manual per-app stealth setup.
+void test_jailbreak_detection_false_positive_defaults() {
+    std::cout << "-- Running test_jailbreak_detection_false_positive_defaults...\n";
+    TestFixture f;
+    auto& st = f.rt->stealth();
+
+    std::vector<stealth::DyldImageEntry> images = {
+        {"/var/containers/Bundle/Application/UUID/TycoonGame.app/TycoonGame", 0x100000000ULL, 0},
+        {"/var/containers/Bundle/Application/UUID/TycoonGame.app/Frameworks/UnityFramework.framework/UnityFramework", 0x104000000ULL, 0},
+        {"/var/containers/Bundle/Application/UUID/TycoonGame.app/Frameworks/MemForge.dylib", 0x108000000ULL, 0},
+        {"/var/containers/Bundle/Application/UUID/TycoonGame.app/Frameworks/libAppCoreSupport.dylib", 0x109000000ULL, 0},
+        {"/usr/lib/libSystem.B.dylib", 0x180000000ULL, 0}
+    };
+    const std::string main_bin = "/var/containers/Bundle/Application/UUID/TycoonGame.app/TycoonGame";
+    std::vector<uint8_t> clean_binary = {0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01};
+    uint64_t expected_hash = stealth::StealthManager::compute_fnv1a64(clean_binary.data(), clean_binary.size());
+
+    // Canonical jailbreak file-existence probes a Tycoon game runs at startup.
+    std::vector<std::string> jb_paths = {
+        "/Applications/Cydia.app", "/bin/bash", "/usr/sbin/sshd",
+        "/etc/apt", "/private/var/lib/apt", "/usr/libexec/cydia"
+    };
+    std::vector<uint8_t> prologue = {0xFD, 0x7B, 0xBF, 0xA9};
+
+    // 1. BUGGY STATE: hooks installed but no method active (passthrough) -> the
+    //    injected dylib is visible and the JB check false-alarms.
+    auto baseline = f.game.detector().run_startup_checks(
+        images, main_bin, clean_binary, expected_hash, jb_paths, prologue, prologue, &st);
+    EXPECT_TRUE(!baseline.app_started_ok);
+    EXPECT_EQ(baseline.status_banner, "app tampered");
+
+    // 2. THE FIX: the early constructor's activation, defaults only.
+    auto active = st.enable_early_anti_detection();
+    EXPECT_TRUE(!active.empty());
+
+    auto fixed = f.game.detector().run_startup_checks(
+        images, main_bin, clean_binary, expected_hash, jb_paths, prologue, prologue, &st);
+    EXPECT_TRUE(fixed.app_started_ok);
+    EXPECT_TRUE(!fixed.tamper_triggered);
+    EXPECT_EQ(fixed.status_banner, "OK");
+    EXPECT_EQ(fixed.triggered_checks.size(), 0ULL);
+
+    // 3. canOpenURL(cydia://) / canOpenURL(sileo://) -> not installed; https passes.
+    EXPECT_TRUE(st.should_mask_url_scheme("cydia://package/com.example"));
+    EXPECT_TRUE(st.should_mask_url_scheme("sileo"));
+    EXPECT_TRUE(!st.should_mask_url_scheme("https://example.com"));
+
+    // 4. getenv("DYLD_INSERT_LIBRARIES") -> empty; benign vars pass through.
+    EXPECT_TRUE(st.should_mask_env("DYLD_INSERT_LIBRARIES"));
+    EXPECT_TRUE(!st.should_mask_env("HOME"));
+}
+
 } // namespace
 
 int main() {
@@ -696,6 +801,8 @@ int main() {
     test_il2cpp_smart_tools_lua_and_engines();
     test_mcp_server_http_auth_and_workflow();
     test_stealth_anti_tamper_layer();
+    test_il2cpp_thread_attach_guard();
+    test_jailbreak_detection_false_positive_defaults();
 
     std::cout << "\n========================================\n"
               << "MemForge Tests Finished: " << g_passed << " passed, " << g_failed << " failed.\n"
